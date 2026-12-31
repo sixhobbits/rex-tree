@@ -6,6 +6,8 @@ An infinite tree of terminals in [Rex](https://www.superlogical.com/rex/docs), f
 
 [Watch the demo](demo.mp4) (79 seconds, with sound). It is an animation: the map
 and search screens come from the real program, and the projects are invented.
+The screenshots below show the same invented projects: the text, layout and
+titles were captured from a real Rex server, and the window around them is drawn.
 
 ## Install
 
@@ -31,6 +33,8 @@ A group is a parent terminal, S, and up to four children, E R D F:
 
         E R
     S   D F
+
+![A group: the parent Kestrelmoor on the left, and its four children E, R, D and F on the right](screenshots/group.png)
 
 | Key | Does |
 |---|---|
@@ -68,9 +72,13 @@ moving any terminals: S goes up, E R D F go down. So `ssdef` is up two levels
 and down three in another branch, and Return jumps there. Backspace undoes a
 letter, the arrow keys move row by row, and Escape closes the map.
 
+![The map over a group, with the cursor on reminder emails after the keys S S D E F](screenshots/map.png)
+
 ⌥/, or / in the map, searches. Every word has to match a node's name, title,
 folder or the names above it; a few letters of a name in order are enough. Tab
 shows the result in the map.
+
+![Searching for "remind" finds the reminder emails node and shows where it is](screenshots/search.png)
 
 Unnamed shells in the home directory with nothing else below them fold into one
 row, and search leaves them out.
@@ -81,6 +89,20 @@ row, and search leaves them out.
 it, including nodes created later. A node below can have a colour of its own, and
 `rtree color . off` goes back to the inherited one. The same command takes paths,
 so an agent can colour the nodes below it: `rtree color e r/d green`.
+
+## Agents
+
+An agent in a node uses `rtree` to list, read, message, create and colour the
+nodes below its own.
+
+![The rtree command in the Tidewell docs node: listing its children, reading one, and creating another](screenshots/agent.png)
+
+With the skill installed, an agent first decides which pane a new task belongs
+in, and says so. A pane named for an area, or with several subjects below it,
+keeps quick questions and hands project work down: to a child on the same
+subject if there is one, or else to a new node with a written brief. A pane that
+is already on the subject, or was started with a brief, does the work itself. If
+all four slots are taken, the new node goes below the closest match.
 
 ## How it works
 
@@ -110,6 +132,7 @@ runs `rex` directly can still reach every terminal.
 | `bin/rtree-map` | The map and the search |
 | `skill/` | Tells a coding agent how to use `rtree` |
 | `test.py` | End-to-end tests |
+| `screenshots/` | The pictures on this page |
 
 After changing the Lua, run `python3 test.py` (it uses its own throwaway Rex
 server), then `rex config reload`.
