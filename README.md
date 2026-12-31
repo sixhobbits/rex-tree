@@ -74,9 +74,15 @@ letter, the arrow keys move row by row, and Escape closes the map.
 
 ![The map over a group, with the cursor on reminder emails after the keys S S D E F](screenshots/map.png)
 
+If the tree is taller than the pane, the map folds the deepest branches first,
+and only as many as it must, so the top levels stay in view. A folded row says
+how much it hides and what is busy there, such as `+ 5 below, 1 working`. Move
+onto it to open it; something else folds instead. If the tree still doesn't fit,
+the map scrolls.
+
 ⌥/, or / in the map, searches. Every word has to match a node's name, title,
 folder or the names above it; a few letters of a name in order are enough. Tab
-shows the result in the map.
+shows the result in the map, unfolded.
 
 ![Searching for "remind" finds the reminder emails node and shows where it is](screenshots/search.png)
 

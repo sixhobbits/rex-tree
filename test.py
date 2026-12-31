@@ -2,10 +2,14 @@
 """End-to-end test of rex-tree against a throwaway Rex server.
 
 Runs its own server, socket and state directory, so the real one is untouched.
-The parts, "tree" and "map", run at the same time. Name one to run only that.
+The parts, "tree", "map" and "fold", run at the same time. Name one to run only that.
 """
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -314,6 +318,15 @@ def tree_map():
     check("unused shells fold into one row, and unfold on the way in",
           "more unused" not in rex("capture", "-b", box), rex("capture", "-b", box))
     rex("send", "-b", box, "--", "\x7f" * 6)
+    # The same map in a short pane, then a tall one again.
+    size = json.loads(rex("block", "call", "-b", box, "size"))
+    rex("send", "-b", box, "--", "s")
+    rex("block", "call", "-b", box, "resize", json.dumps({"columns": size["columns"], "rows": 9}))
+    map_shows(box, "below")
+    check("a shorter pane folds branches", "Hi" in rex("capture", "-b", box), rex("capture", "-b", box))
+    rex("block", "call", "-b", box, "resize", json.dumps({"columns": size["columns"], "rows": size["rows"]}))
+    map_shows(box, "renamed")
+    rex("send", "-b", box, "--", "\x7f")
     # Up three levels and down three in another branch, in one chain.
     rex("send", "-b", box, "--", "sss")
     map_shows(box, "S S S")
@@ -353,6 +366,96 @@ def tree_map():
     check("the tree's keys go to the map while it is open", state().get("map") == box, state())
     rex("do", "-s", state()["session_id"], "tree_map", "--args", "{}")
     check("opening it again closes it", box not in all_blocks(), state())
+
+
+def big_map(at="/e/e/e/e"):
+    """The map program, in this process, on an invented tree of 105 panes in 6 levels."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("rtree_map", f"{HERE}/bin/rtree-map")
+    program = importlib.util.module_from_spec(importlib.util.spec_from_loader("rtree_map", loader))
+    loader.exec_module(program)
+    paths = ["/"] + [f"/{a}" for a in "erdf"] + [f"/{a}/{b}" for a in "erdf" for b in "erdf"]
+    paths += [f"/{a}/{b}/{c}" for a in "erdf" for b in "erd" for c in "erd"]
+    paths += [f"/{a}/{b}/e/{d}" for a in "erdf" for b in "erd" for d in "er"]
+    paths += [f"/{a}/{b}/e/e/{d}" for a in "erdf" for b in "er" for d in "erd"]
+    state = {"/d/d/e/r": "working", "/d/d/r": "blocked", "/d/d/d": "done"}
+    info = {"at": at, "nodes": [{"path": p, "name": "n" + p.replace("/", ""), "named": True, "program": "x",
+                                 "title": "", "state": state.get(p), "cwd": "/x"} for p in paths]}
+    program.subprocess = type("Fake", (), {
+        "run": staticmethod(lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(info), ""))})
+    program.open = lambda *a, **k: io.StringIO('{"session_id": "x"}')
+    return program, program.Map(program.Tree(), False)
+
+
+def drawn(view, height, columns=100):
+    """The names on the rows that the map draws, and the whole text."""
+    out, sys.stdout = sys.stdout, io.StringIO()
+    try:
+        view.draw(os.terminal_size((columns, height + 4)))
+        text = re.sub(r"\x1b\[[?0-9;]*[a-zA-Z]", "", sys.stdout.getvalue()).replace("\r", "")
+    finally:
+        sys.stdout = out
+    rows = text.split("\n")[2:2 + height]
+    return [m[1] for m in (re.search(r"\b(n[erdf]*)\b", r) for r in rows) if m], text
+
+
+def fold():
+    program, view = big_map()
+    everything = len(view.tree.nodes)
+    name = lambda p: "n" + p.replace("/", "")
+    top = lambda levels: {name(p) for p in view.tree.nodes if len(name(p)) <= levels}
+    check("a tree that fits is not folded", len(drawn(view, everything)[0]) == everything
+          and "below" not in drawn(view, everything)[1])
+    for height in (104, 80, 60, 45, 30):
+        names, text = drawn(view, height)
+        check(f"at {height} rows it folds to fit, and shows the top 3 levels",
+              len(names) <= height and top(3) <= set(names) and view.top == 0, text)
+        check("  with no more folded than needed", all(
+            len(names) + len(view.tree.below(p)) > height for p in view.tree.folds(view.cursor, height)), text)
+    names, text = drawn(view, 104)
+    check("the deepest branch folds first", set(map(name, view.tree.nodes)) - set(names)
+          == {"nfreee", "nfreer", "nfreed"}, text)
+    names, text = drawn(view, 20)
+    check("at 20 rows it shows the top 2 levels and the cursor", len(names) <= 20 and view.top == 0
+          and top(2) | {name(view.cursor)} <= set(names), text)
+    row = next(r for r in drawn(view, 30)[1].split("\n") if re.search(r"\bndd\b", r))
+    check("a folded row counts what it hides", "+ 5 below, 1 working, 1 blocked" in row, row)
+
+    for height in (60, 30, 20):
+        program, view = big_map()
+        drawn(view, height)
+        for key in "ssss" + "dde":
+            view.key(key)
+            names, text = drawn(view, height)
+            check_quietly(f"{key} keeps the cursor on screen", name(view.cursor) in names, text)
+        check(f"at {height} rows a chain of letters opens a folded branch",
+              view.cursor == "/d/d/e" and {"ndde", "nddee", "ndder", "nddr"} <= set(names), text)
+        check("  and the current pane, or the row that hides it, is marked", text.count("●") == 1, text)
+        view.key("\x7f")
+        check("  and backspace goes back", view.cursor == "/d/d")
+
+    program, view = big_map(at="/")
+    order = sorted(view.tree.nodes, key=lambda p: [program.SLOTS.index(s) for s in p.split("/") if s])
+    seen = [view.cursor]
+    for _ in order[1:]:
+        names, text = drawn(view, 25)
+        view.key("down")
+        seen.append(view.cursor)
+        check_quietly("down keeps the cursor on screen", name(view.cursor) in drawn(view, 25)[0], text)
+    check("the down arrow opens each branch it reaches, so it visits every pane", seen == order, seen)
+
+    program, view = big_map()
+    names, text = drawn(view, 4)
+    check("when even the top does not fit, it scrolls to the cursor", len(names) == 4
+          and view.top > 0 and name(view.cursor) in names, text)
+    drawn(view, 25)
+    for key in "/nfreed":
+        view.key(key)
+    check("search finds a folded pane", view.tree.search(view.query)[0] == "/f/r/e/e/d", view.query)
+    names, text = drawn(view, 25)
+    view.key("\t")
+    names, text = drawn(view, 25)
+    check("and tab shows it in the map", view.cursor == "/f/r/e/e/d" and "nfreed" in names, text)
 
 
 def background(path):
@@ -427,6 +530,10 @@ def restart(server, before):
 
 
 def run(part):
+    if part == "fold":
+        fold()
+        shutil.rmtree(ROOT)
+        return print("fold: all passed")
     server = start()
     try:
         if part == "tree":
@@ -447,10 +554,10 @@ def run(part):
 
 
 if __name__ == "__main__":
-    named = [a for a in sys.argv[1:] if a in ("tree", "map")]
+    named = [a for a in sys.argv[1:] if a in ("tree", "map", "fold")]
     if named:
         run(named[0])
     else:
         shutil.rmtree(ROOT)
-        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map")]
+        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "fold")]
         sys.exit(max([p.wait() for p in parts]))
