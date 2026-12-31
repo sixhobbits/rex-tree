@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""The map of the whole tree, in a floating pane. Opened by rex-tree.lua.
+
+Letters move the cursor through the tree without moving any terminals: S goes
+up, E R D F go down. Return jumps to the node under the cursor. / searches.
+
+Unnamed shells in the home directory, with nothing else below them, are folded
+into one row. They unfold when the cursor goes inside.
+"""
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+import unicodedata
+
+SLOTS = "erdf"
+STATE = os.path.join(
+    os.environ.get("REX_TREE_STATE_DIR") or os.path.expanduser("~/.local/state/rex-tree"),
+    "tree.json",
+)
+REFRESH = 3  # seconds between updates of names and states
+RESET, BOLD, DIM, REVERSE = "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[7m"
+# How each state a program reports is colored. Others are dim.
+STATE_COLORS = {"working": "\x1b[34m", "running": "\x1b[34m", "waiting": "\x1b[33m",
+                "blocked": "\x1b[33m", "needs_input": "\x1b[33m", "done": "\x1b[32m", "error": "\x1b[31m"}
+ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left"}
+
+
+# Paths -------------------------------------------------------------------
+
+def parent(path):
+    return None if path == "/" else path.rpartition("/")[0] or "/"
+
+
+def child(path, slot):
+    return path.rstrip("/") + "/" + slot
+
+
+def slot_of(path):
+    return "" if path == "/" else path[-1].upper()
+
+
+# Text --------------------------------------------------------------------
+
+def width(text):
+    return sum(0 if unicodedata.combining(c) or c in "\u200d\ufe0f"
+               else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def fit(text, columns):
+    """Text cut to at most this many columns, with an ellipsis if cut."""
+    if width(text) <= columns:
+        return text
+    out, used = "", 0
+    for c in text:
+        used += width(c)
+        if used > columns - 1:
+            break
+        out += c
+    return out + "…" if columns > 0 else ""
+
+
+def pad(text, columns):
+    text = fit(text, columns)
+    return text + " " * (columns - width(text))
+
+
+def clean(text):
+    """One line, without the spinner that programs put before their title."""
+    text = "".join(c if c.isprintable() else " " for c in text or "")
+    return re.sub(r"^[\s✳✻✽✶✢·*\u2800-\u28ff]+", "", text).strip()
+
+
+# Tree --------------------------------------------------------------------
+
+class Tree:
+    def __init__(self):
+        with open(STATE) as f:
+            self.session = json.load(f)["session_id"]
+        self.refresh()
+
+    def refresh(self):
+        r = subprocess.run(["rex", "do", "-s", self.session, "tree_info", "--json"],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip() or "tree_info failed")
+        info = json.loads(r.stdout)
+        self.at = info["at"]
+        self.nodes = {n["path"]: n for n in info["nodes"]}
+        home = os.path.expanduser("~")
+        for n in self.nodes.values():
+            n["name"] = clean(n["name"]) or "?"
+            cwd = n.get("cwd") or ""
+            cwd = "~" + cwd[len(home):] if (cwd + "/").startswith(home + "/") else cwd
+            title = clean(n.get("title")) if n.get("program") else ""
+            n["summary"] = title if title and title != n["name"] else cwd if cwd != n["name"] else ""
+            n["spare"] = not (n["named"] or n.get("program") or n.get("state")) and cwd in ("", "~")
+        for path in sorted(self.nodes, key=len, reverse=True):
+            below = self.below(path)
+            self.nodes[path]["spare"] &= all(self.nodes[p]["spare"] for p in below)
+            self.nodes[path]["size"] = 1 + sum(self.nodes[p]["size"] for p in below)
+
+    def below(self, path):
+        return [child(path, s) for s in SLOTS if child(path, s) in self.nodes]
+
+    def rows(self, cursor):
+        """Each visible node, with the lines drawn before it."""
+        rows = []
+
+        def walk(path, lead, branch):
+            rows.append((path, lead + branch))
+            if self.nodes[path]["spare"] and not cursor.startswith(path.rstrip("/") + "/"):
+                return
+            below = self.below(path)
+            lead += {"": "", "├ ": "│ ", "└ ": "  "}[branch]
+            for p in below:
+                walk(p, lead, "└ " if p == below[-1] else "├ ")
+        walk("/", "", "")
+        return rows
+
+    def color(self, path):
+        while path:
+            if self.nodes[path].get("color"):
+                return self.nodes[path]["color"]
+            path = parent(path)
+
+    def crumb(self, path):
+        parts = []
+        while path:
+            parts.insert(0, self.nodes[path]["name"])
+            path = parent(path)
+        return " › ".join(parts)
+
+    def search(self, query):
+        """Paths that match every word of the query, best first. Spare shells never do."""
+        found = []
+        order = lambda p: [SLOTS.index(s) for s in p.split("/") if s]
+        for path in sorted(self.nodes, key=order):
+            n = self.nodes[path]
+            if n["spare"]:
+                continue
+            name, total = n["name"].lower(), 0
+            rest = f"{n['summary']} {n.get('cwd') or ''}".lower()
+            above = self.crumb(parent(path)).lower() if path != "/" else ""
+            for word in query.lower().split():
+                score = match(word, name, rest, above)
+                if score is None:
+                    break
+                total += score
+            else:
+                found.append((total, len(name) if query else 0, order(path), path))
+        return [f[-1] for f in sorted(found)]
+
+
+def match(word, name, rest, above):
+    """How well a word matches a node, 0 being best, or None."""
+    if name.startswith(word):
+        return 0
+    if re.search(r"\b" + re.escape(word), name):
+        return 1
+    if word in name:
+        return 2
+    if word in rest:
+        return 4
+    if word in above:
+        return 6
+    letters = iter(name)
+    if all(c in letters for c in word):
+        return 8
+    return None
+
+
+# Screen ------------------------------------------------------------------
+
+class Map:
+    def __init__(self, tree, searching):
+        self.tree = tree
+        self.cursor = tree.at
+        self.history = []  # cursors before each letter, for backspace
+        self.trail = ""
+        self.message = ""
+        self.top = 0
+        self.only_search = searching
+        self.query = "" if searching else None
+        self.picked = 0
+
+    # Drawing
+
+    def ink(self, path):
+        color = self.tree.color(path)
+        if not color:
+            return ""
+        return "\x1b[38;2;%d;%d;%dm" % tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+    def line(self, path, lead, columns, selected, summary):
+        n = self.tree.nodes[path]
+        here = path == self.tree.at
+        state = n.get("state") or ""
+        key = slot_of(path)
+        # The keys that work from here stand out.
+        reachable = self.query is None and path != "/" and parent(path) == self.cursor
+        left = min(columns * 3 // 5, max(30, columns // 2))
+        room = max(8, left - width(lead) - (2 if key else 0) - 4)
+        name = fit(n["name"], room)
+        used = width(lead) + (2 if key else 0) + width(name) + (2 if here else 0)
+        tail = columns - max(used + 2, left) - (width(state) + 2 if state else 0)
+        gap = " " * max(2, left - used)
+        if selected:
+            text = f"{lead}{key + ' ' if key else ''}{name}{' ●' if here else ''}{gap}{pad(summary, max(0, tail))}"
+            return REVERSE + pad(text + (f"  {state}" if state else ""), columns) + RESET
+        keyed = f"{REVERSE + BOLD if reachable else DIM}{key}{RESET} " if key else ""
+        return (f"{DIM}{lead}{RESET}{keyed}{BOLD if n.get('named') else ''}{self.ink(path)}{name}{RESET}"
+                f"{' ' + BOLD + '●' + RESET if here else ''}{gap}{DIM}{pad(summary, max(0, tail))}{RESET}"
+                + (f"  {STATE_COLORS.get(state, DIM)}{state}{RESET}" if state else ""))
+
+    def draw(self, size):
+        columns, height = max(20, size.columns - 2), max(1, size.lines - 4)
+        if self.query is None:
+            rows = self.tree.rows(self.cursor)
+            shown = {p for p, _ in rows}
+            index = next(i for i, r in enumerate(rows) if r[0] == self.cursor)
+            head = self.tree.crumb(self.cursor)
+            foot = self.message or (f"{self.trail}   " if self.trail else "") + \
+                "S up   E R D F down   ↑↓ move   ⌫ back   ⏎ jump   / search   esc close"
+        else:
+            found = self.tree.search(self.query)
+            self.found = found
+            self.picked = index = max(0, min(self.picked, len(found) - 1))
+            rows = [(p, "") for p in found]
+            head = f"Search: {self.query}█"
+            foot = f"{len(found)} found   ↑↓ move   ⏎ jump   tab show in map   esc " + \
+                ("close" if self.only_search else "back")
+        # Keep some rows visible around the cursor.
+        margin = min(4, (height - 1) // 2)
+        self.top = max(min(self.top, index - margin), index + margin - height + 1)
+        self.top = max(0, min(self.top, len(rows) - height))
+        out = [f"\x1b[?25l\x1b[H {BOLD}{fit(head, columns)}{RESET}\x1b[K", "\x1b[K"]
+        for i, (path, lead) in enumerate(rows[self.top:self.top + height], self.top):
+            n = self.tree.nodes[path]
+            summary = n["summary"]
+            if self.query is None and n["size"] > 1 and child(path, "") + self.first(path) not in shown:
+                summary = f"+ {n['size'] - 1} more unused below"
+            if self.query is not None and path != "/":
+                summary = self.tree.crumb(parent(path)) + ("  ·  " + summary if summary else "")
+            out.append(" " + self.line(path, lead, columns, i == index, summary) + "\x1b[K")
+        out += ["\x1b[K"] * (height - len(out) + 2)
+        out += ["\x1b[K", f" {DIM}{fit(foot, columns)}{RESET}\x1b[K"]
+        sys.stdout.write("\r\n".join(out) + "\x1b[J")
+        sys.stdout.flush()
+
+    def first(self, path):
+        """The slot of a node's first child, if it has one."""
+        below = self.tree.below(path)
+        return below[0][-1] if below else ""
+
+    # Keys.
+
+    def move(self, path, key):
+        self.history.append((self.cursor, self.trail))
+        self.cursor = path
+        self.trail = f"{self.trail} {key}".strip()
+
+    def step(self, by):
+        paths = [p for p, _ in self.tree.rows(self.cursor)]
+        self.cursor = paths[max(0, min(len(paths) - 1, paths.index(self.cursor) + by))]
+        self.history, self.trail = [], ""
+
+    def key(self, key):
+        self.message = ""
+        (self.map_key if self.query is None else self.search_key)(key)
+
+    def map_key(self, key):
+        low = key.lower()
+        if key in ("esc", "\x03", "q", "g"):
+            self.act("tree_map")
+        elif key == "\r":
+            self.act("tree_go", path=self.cursor)
+        elif key == "/":
+            self.query, self.picked, self.top = "", 0, 0
+        elif low == "s" or key == "left":
+            if self.cursor == "/":
+                self.message = "This is the top of the tree"
+            else:
+                self.move(parent(self.cursor), "S")
+        elif len(low) == 1 and low in SLOTS:
+            if child(self.cursor, low) in self.tree.nodes:
+                self.move(child(self.cursor, low), low.upper())
+            else:
+                self.message = f"Nothing at {low.upper()} below {self.tree.nodes[self.cursor]['name']}"
+        elif key == "right":
+            slot = self.first(self.cursor)
+            if slot:
+                self.move(child(self.cursor, slot), slot.upper())
+        elif key == "\x7f" and self.history:
+            self.cursor, self.trail = self.history.pop()
+        elif key in ("up", "down"):
+            self.step(-1 if key == "up" else 1)
+
+    def search_key(self, key):
+        if key == "\x03" or key == "esc" and self.only_search:
+            self.act("tree_map")
+        elif key == "esc":
+            self.query, self.top = None, 0
+        elif key == "\r":
+            found = self.tree.search(self.query)
+            if found:
+                self.act("tree_go", path=found[min(self.picked, len(found) - 1)])
+        elif key == "\t":
+            found = self.tree.search(self.query)
+            if found:
+                self.cursor = found[min(self.picked, len(found) - 1)]
+                self.query, self.only_search = None, False
+                self.history, self.trail, self.top = [], "", 0
+        elif key in ("up", "down"):
+            self.picked = max(0, self.picked + (-1 if key == "up" else 1))
+        elif key == "\x7f":
+            self.query, self.picked = self.query[:-1], 0
+        elif key == "\x15":
+            self.query, self.picked = "", 0
+        elif len(key) == 1 and key.isprintable():
+            self.query, self.picked = self.query + key, 0
+
+    def act(self, action, **args):
+        """Run an action that closes this pane. The command must outlive it."""
+        p = subprocess.Popen(["rex", "do", "-s", self.tree.session, action, "--args", json.dumps(args)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+        _, err = p.communicate()
+        if p.returncode:
+            self.message = err.strip() or f"{action} failed"
+
+
+def keys(data):
+    """Split terminal input into keys. Alt with a letter counts as the letter."""
+    i = 0
+    while i < len(data):
+        arrow = re.match(r"\x1b[\[O]([A-D])", data[i:])
+        other = re.match(r"\x1b[\[O][0-9;?]*[ -/]*[@-~]", data[i:])
+        if arrow:
+            yield ARROWS[arrow[1]]
+            i += arrow.end()
+        elif other:
+            i += other.end()
+        elif data[i] == "\x1b" and i + 1 < len(data) and data[i + 1] != "\x1b":
+            i += 1
+        else:
+            yield {"\x1b": "esc", "\n": "\r", "\x08": "\x7f"}.get(data[i], data[i])
+            i += 1
+
+
+def main():
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)
+    before = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        view = Map(Tree(), "--search" in sys.argv[1:])
+        size, updated, pending = None, time.monotonic(), b""
+        while True:
+            now = os.get_terminal_size(0)
+            if now != size:
+                size = now
+                view.draw(size)
+            if select.select([0], [], [], 0.25)[0]:
+                data = os.read(0, 4096)
+                if not data:
+                    return
+                pending += data
+                if pending.endswith(b"\x1b") and select.select([0], [], [], 0.03)[0]:
+                    continue  # the rest of an escape sequence
+                try:
+                    text = pending.decode()
+                except UnicodeDecodeError:
+                    continue  # the rest of a character
+                pending = b""
+                for key in keys(text):
+                    view.key(key)
+                view.draw(size)
+            elif time.monotonic() - updated > REFRESH:
+                at = view.tree.at
+                view.tree.refresh()
+                view.tree.at = at
+                while view.cursor not in view.tree.nodes:
+                    view.cursor = parent(view.cursor)
+                view.history = [h for h in view.history if h[0] in view.tree.nodes]
+                updated = time.monotonic()
+                view.draw(size)
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, before)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""End-to-end test of rex-tree against a throwaway Rex server.
+
+Runs its own server, socket and state directory, so the real one is untouched.
+The parts, "tree" and "map", run at the same time. Name one to run only that.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = tempfile.mkdtemp(prefix="rt", dir="/tmp")
+SOCK = f"unix://{ROOT}/s"
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("REX_")}
+ENV["REX_TREE_STATE_DIR"] = f"{ROOT}/tree"
+ENV["REX_SERVER"] = SOCK  # panes inherit it, or their rex commands would reach the real server
+PROMOTE = "shift+alt"
+KEYS = {"e": ("key_e", 101), "r": ("key_r", 114), "d": ("key_d", 100), "f": ("key_f", 102),
+        "v": ("key_v", 118), "s": ("key_s", 115)}
+
+
+def rex(*args, check=True, env=ENV):
+    r = subprocess.run(["rex", "-S", SOCK, *args], capture_output=True, text=True, env=env)
+    if check and r.returncode:
+        raise SystemExit(f"rex {args}: {r.stderr or r.stdout}")
+    return r.stdout
+
+
+def start():
+    with open(f"{ROOT}/init.lua", "w") as f:
+        f.write('require("rex-tree")\n')
+    if not os.path.lexists(f"{ROOT}/rex-tree.lua"):
+        os.symlink(f"{HERE}/rex-tree.lua", f"{ROOT}/rex-tree.lua")
+    log = open(f"{ROOT}/log", "a")
+    p = subprocess.Popen(["rex", "server", "run", "--listen", SOCK, "--state-dir", f"{ROOT}/state",
+                          "--config", f"{ROOT}/init.lua"], env=ENV, stdout=log, stderr=log)
+    for _ in range(50):
+        if subprocess.run(["rex", "-S", SOCK, "--autostart=false", "ls"], capture_output=True, env=ENV).returncode == 0:
+            return p
+        time.sleep(0.1)
+    raise SystemExit("server did not start")
+
+
+def state():
+    with open(f"{ROOT}/tree/tree.json") as f:
+        return json.load(f)
+
+
+def view():
+    return json.loads(rex("api", "call", "-s", state()["session_id"], "session.view"))
+
+
+def blocks():
+    out = rex("api", "call", "-s", state()["session_id"], "session.list_blocks")
+    return {b["block_id"]: b for b in json.loads(out)["blocks"] if b["block_id"] != state().get("banner")}
+
+
+def press(name, mods="alt", handled=True):
+    key, code = KEYS[name]
+    session = state()["session_id"]
+    lua = f"""
+      local s = "{session}"
+      rex.call("session.attach", {{ session_id = s }})
+      local r, err = rex.call("client.key", {{ session_id = s, key = {{ key = "{key}", mods = "{mods}",
+        consumed_mods = "", text = "", unshifted_codepoint = {code}, composing = false, action = "press" }} }})
+      if err then error(err, 0) end
+      return r"""
+    out = json.loads(rex("do", "-s", session, "-e", lua, "--json"))
+    assert out["handled"] == handled, f"{name}: handled is {out['handled']}"
+
+
+def label(path):
+    return blocks()[block(path)].get("label", "")
+
+
+def stage():
+    """Block rectangles in the active window, and the focused block."""
+    v = view()
+    w = next(w for w in v["windows"] if w["window_id"] == v["active_window_id"])
+    rects = {}
+
+    def walk(n):
+        if n.get("block_id"):
+            rects[n["block_id"]] = n["rect"]
+        for side in ("before", "after"):
+            if n.get(side):
+                walk(n[side])
+        if n.get("split"):
+            walk(n["split"])
+    for layer in w["layers"]:
+        walk(layer["layout"])
+    # A parent on the stage, and only that, has the label above it.
+    label_rect = rects.pop(state().get("banner"), None)
+    parent = rects.get(block(state()["current"]))
+    if state()["current"] == state()["group"] and parent:
+        check_quietly("label above the parent", label_rect and label_rect[1] < parent[1]
+                      and label_rect[0] == parent[0], (label_rect, parent))
+    else:
+        check_quietly("no label", label_rect is None, label_rect)
+    return rects, w["focused_block_id"], w["label"], len(v["windows"])
+
+
+def block(path):
+    return state()["nodes"][path]["block"]
+
+
+def check(what, ok, detail=""):
+    print(("ok   " if ok else "FAIL ") + what, "" if ok else detail)
+    if not ok:
+        raise SystemExit(1)
+
+
+def check_quietly(what, ok, detail):
+    if not ok:
+        check(what, ok, detail)
+
+
+def solo(path, what):
+    rects, focus, label, windows = stage()
+    check(what, set(rects) == {block(path)} and focus == block(path) and windows == 1
+          and state()["current"] == path, (rects, focus, label, windows, state()))
+
+
+def overview(group, focused, key, what):
+    press(key)
+    rects, focus, _, windows = stage()
+    check(what, len(rects) == 5 and windows == 1 and state()["current"] == group
+          and block(group) in rects and focus == block(focused), (rects, focus, state()))
+
+
+def main():
+    # A second session, as in real use: Rex only guesses the session if there is one.
+    rex("new", "Other")
+    rex("do", "tree_open", check=False)
+    solo("/", "opens on the root alone")
+    root = block("/")
+    rex("block", "call", "-b", root, "write", json.dumps({"data": "cd /usr/local && MARK=root\r"}))
+    time.sleep(1.5)
+
+    press("d")
+    solo("/d", "alt+d creates /d")
+    press("f")
+    solo("/f", "alt+f from a child switches to its sibling")
+    press("d")
+    press("d")
+    solo("/d", "a letter pressed twice stays put")
+    check("switching never nests", set(state()["nodes"]) == {"/", "/d", "/f"}, state())
+    check("the title says where you are and what the keys reach",
+          label("/d").startswith("Command › D local") and "S Command" in label("/d") and "F local" in label("/d"),
+          label("/d"))
+    press("s")
+    solo("/", "alt+s goes to the parent")
+    press("s")
+    solo("/", "and stays at the root")
+
+    press("v")
+    rects, focus, _, windows = stage()
+    check("alt+v shows five panes in one window", len(rects) == 5 and windows == 1, rects)
+    check("typing still goes to the parent", focus == root)
+    empties = {s: b for b, s in state()["empty"].items()}
+    pos = {**{s: rects[block("/" + s)] for s in "df"}, **{s: rects[b] for s, b in empties.items()}}
+    check("the grid matches the keys", pos["e"][0] == pos["d"][0] < pos["r"][0] == pos["f"][0]
+          and pos["e"][1] == pos["r"][1] < pos["d"][1] == pos["f"][1], pos)
+    overview("/", "/d", "d", "a letter moves to that square")
+    overview("/", "/f", "f", "and to the next")
+    overview("/", "/r", "r", "and fills an empty square")
+    rects = stage()[0]
+    check("in the right place", rects[block("/r")] == pos["r"], (rects[block("/r")], pos["r"]))
+    overview("/", "/", "s", "alt+s goes back to the parent's pane")
+
+    # Promote /d, with something running in it.
+    was = block("/d")
+    rex("do", "-s", state()["session_id"], "tree_name", "--args", '{"path": "/d", "name": "Docs"}')
+    press("d")
+    press("s", PROMOTE)
+    time.sleep(1)
+    check("promoting moves the running terminal to a child", block("/d/e") == was and block("/d") != was, state())
+    check("its name goes with it", state()["nodes"]["/d/e"].get("name") == "Docs"
+          and "name" not in state()["nodes"]["/d"], state())
+    rects, focus, *_ = stage()
+    check("and shows the new group, still focused on it",
+          len(rects) == 5 and {block("/d"), was} <= set(rects) and focus == was and state()["current"] == "/d")
+    overview("/d", "/d/r", "r", "letters now switch inside the new group")
+    count = len(blocks())
+    press("s")
+    press("s", PROMOTE)
+    check("promoting a parent does nothing", len(blocks()) == count and "already" in label("/d"), label("/d"))
+    overview("/", "/", "s", "alt+s from a parent goes up a group")
+    overview("/", "/d", "d", "a letter goes to that pane, even if it is a parent")
+    overview("/", "/f", "f", "and the letters still mean the panes on screen")
+    overview("/", "/d", "d", "going back to it")
+    overview("/", "/d", "d", "and pressing its letter again changes nothing")
+    overview("/d", "/d", "v", "alt+v on it opens its group")
+
+    press("v")
+    solo("/d", "alt+v again shows one terminal")
+    check("empty squares are cleaned up", set(blocks()) == {n["block"] for n in state()["nodes"].values()})
+    press("e")
+    solo("/d/e", "letters work the same one at a time")
+    press("r")
+    solo("/d/r", "between siblings")
+    press("s")
+    press("s")
+    solo("/", "and alt+s goes up level by level")
+    press("d")
+    press("f")
+    solo("/f", "one at a time, letters also stay in the group")
+    press("d")
+    check("the title says how to open a parent", "⌥V opens its 2" in label("/d"), label("/d"))
+    overview("/d", "/d", "v", "and alt+v opens it")
+    press("s")
+    press("v")
+    solo("/", "back to one at a time")
+    rex("block", "call", "-b", block("/d/r"), "write", json.dumps({"data": "exit\r"}))
+    time.sleep(1)
+    press("d")
+    press("s")
+    check("a closed child leaves its slot", "/d/r" not in state()["nodes"], state())
+
+    rex("split", "-s", state()["session_id"], "-b", root)
+    press("d")
+    press("s")
+    solo("/", "a split made by hand is taken off the stage")
+    check("and becomes the first free child", "/e" in state()["nodes"], state())
+
+    # The agent's side, as seen from /d.
+    env = {**ENV, "REX_SERVER": SOCK, "REX_BLOCK": block("/d")}
+
+    def rtree(*args):
+        return subprocess.run([f"{HERE}/bin/rtree", *args], capture_output=True, text=True, env=env)
+    out = json.loads(rtree("ls", "--json").stdout)
+    check("rtree sees its own subtree only", [n["path"] for n in out] == [".", "e"], out)
+    for path in ("/", "/e", "..", "../e"):
+        check(f"rtree refuses {path}", rtree("read", path).returncode != 0)
+    r = rtree("new", "e/f", "worker")
+    check("rtree new creates a node without moving the user",
+          r.returncode == 0 and state()["current"] == "/" and "/d/e/f" in state()["nodes"], r.stderr)
+    time.sleep(1.5)
+    r = rtree("name", "e/f", "renamed")
+    check("rtree name works", state()["nodes"]["/d/e/f"].get("name") == "renamed", r.stderr)
+    rtree("send", "e/f", "echo $((40+2))x; pwd")
+    time.sleep(1)
+    r = rtree("read", "e/f")
+    check("rtree send and read work", "42x" in r.stdout, r.stdout + r.stderr)
+
+    rex("block", "call", "-b", block("/d"), "write", json.dumps({"data": "pwd\r"}))
+    time.sleep(1)
+    check("a child starts in its parent's directory", "/usr/local" in rex("capture", "-b", block("/d")),
+          rex("capture", "-b", block("/d")))
+
+    colors(rtree)
+    rex("do", "-s", state()["session_id"], "tree_name", "--args", '{"path": "/", "name": "Hi"}')
+    time.sleep(1)
+    shown = rex("capture", "-b", state()["banner"])
+    check("the label shows the parent's name", "█▄▄▄█" in shown, shown)
+    print(shown)
+
+    time.sleep(1)
+    rex("do", "-s", state()["session_id"], "tree_new", "--args", '{"path": "/r/e"}')
+    rex("do", "-s", state()["session_id"], "tree_new", "--args", '{"path": "/r/e/e", "name": "Kept"}')
+    rex("do", "-s", state()["session_id"], "tree_new", "--args", '{"path": "/r/r"}')
+    time.sleep(1.5)
+    rex("do", "-s", state()["session_id"], "tree_tidy", "--args", '{"confirmed": true}')
+    left = state()["nodes"]
+    check("tidy closes unused nodes", "/r/r" not in left and "/f" not in left, left)
+    check("and keeps named and used ones", {"/", "/d", "/d/e", "/d/e/f", "/r/e", "/r/e/e"} <= set(left), left)
+
+    before = {p: n["block"] for p, n in state()["nodes"].items()}
+    return before
+
+
+def open_map(**args):
+    rex("do", "-s", state()["session_id"], "tree_map", "--args", json.dumps(args))
+    return state()["map"]
+
+
+def wait_for(what, ready):
+    for _ in range(50):
+        if ready():
+            return
+        time.sleep(0.1)
+    check(what, False, state())
+
+
+def map_shows(box, text):
+    wait_for(f"the map shows {text!r}", lambda: text in rex("capture", "-b", box, check=False))
+
+
+def all_blocks():
+    out = rex("api", "call", "-s", state()["session_id"], "session.list_blocks")
+    return {b["block_id"] for b in json.loads(out)["blocks"]}
+
+
+def tree_map():
+    rex("new", "Other")
+    rex("do", "tree_open", check=False)
+    for path, name in (("/", "Hi"), ("/d", ""), ("/d/e", "Docs"), ("/d/e/f", "renamed"),
+                       ("/r", ""), ("/r/e", ""), ("/r/e/e", "Kept"), ("/f", ""), ("/f/d", ""), ("/f/d/d", "")):
+        action = "tree_name" if path == "/" else "tree_new"
+        rex("do", "-s", state()["session_id"], action, "--args", json.dumps({"path": path, **({"name": name} if name else {})}))
+    rex("do", "-s", state()["session_id"], "tree_go", "--args", '{"path": "/r/e/e"}')
+    nodes = set(state()["nodes"])
+    box = open_map()
+    map_shows(box, "Kept")
+    shown = rex("capture", "-b", box)
+    check("the map shows the whole tree", all(w in shown for w in ("Hi", "renamed", "Kept", "●")), shown)
+    map_shows(box, "+ 2 more unused below")
+    rex("send", "-b", box, "--", "sssfdd")
+    map_shows(box, "S S S F D D")
+    check("unused shells fold into one row, and unfold on the way in",
+          "more unused" not in rex("capture", "-b", box), rex("capture", "-b", box))
+    rex("send", "-b", box, "--", "\x7f" * 6)
+    # Up three levels and down three in another branch, in one chain.
+    rex("send", "-b", box, "--", "sss")
+    map_shows(box, "S S S")
+    rex("send", "-b", box, "--", "def")
+    map_shows(box, "S S S D E F")
+    check("a chain of letters moves only the cursor", state()["current"] != "/d/e/f")
+    rex("send", "-b", box, "--", "e")
+    map_shows(box, "Nothing at E below renamed")
+    rex("send-key", "-b", box, "enter")
+    wait_for("return jumps", lambda: "map" not in state())
+    rects, focus, *_ = stage()
+    check("return jumps to the cursor and closes the map",
+          focus == block("/d/e/f") and box not in all_blocks(), (focus, state()))
+    check("and the map never becomes a node", set(state()["nodes"]) == nodes, state())
+
+    box = open_map(search=True)
+    map_shows(box, "Search:")
+    rex("send", "-b", box, "--", "kpt")
+    map_shows(box, "1 found")
+    rex("send-key", "-b", box, "enter")
+    wait_for("search jumps", lambda: "map" not in state())
+    check("search finds a node by a few letters of its name", stage()[1] == block("/r/e/e"), state())
+
+    box = open_map()
+    map_shows(box, "Kept")
+    rex("send-key", "-b", box, "escape")
+    wait_for("escape closes the map", lambda: box not in all_blocks())
+    check("escape leaves everything as it was", stage()[1] == block("/r/e/e"), stage())
+
+    box = open_map()
+    map_shows(box, "Kept")
+    rex("do", "-s", state()["session_id"], "tree_new", "--args", '{"path": "/r/e/r", "name": "Meanwhile"}')
+    check("a node created behind the map doesn't disturb it",
+          box in all_blocks() and box not in {n["block"] for n in state()["nodes"].values()}, state())
+    map_shows(box, "Meanwhile")
+    press("s", handled=False)
+    check("the tree's keys go to the map while it is open", state().get("map") == box, state())
+    rex("do", "-s", state()["session_id"], "tree_map", "--args", "{}")
+    check("opening it again closes it", box not in all_blocks(), state())
+
+
+def background(path):
+    """Ask the terminal itself for its background, as a program in it would."""
+    out = f"{ROOT}/bg"
+    if os.path.exists(out):
+        os.remove(out)
+    rex("send", "-b", block(path), "--", f"python3 {ROOT}/bg.py {out}")
+    rex("send-key", "-b", block(path), "enter")
+    for _ in range(50):
+        if os.path.exists(out):
+            return open(out).read()
+        time.sleep(0.1)
+    return "no answer"
+
+
+def colors(rtree):
+    with open(f"{ROOT}/bg.py", "w") as f:
+        f.write("""import os, re, select, sys, termios, tty
+fd = os.open("/dev/tty", os.O_RDWR)
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+os.write(fd, b"\\x1b]11;?\\x1b\\\\")
+got = b""
+while select.select([fd], [], [], 1)[0] and not got.endswith((b"\\x07", b"\\x1b\\\\")):
+    got += os.read(fd, 100)
+termios.tcsetattr(fd, termios.TCSANOW, old)
+m = re.search(rb"rgb:(..)..?/(..)..?/(..)", got)
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write("#" + b"".join(m.groups()).decode() if m else repr(got))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+""")
+    plain = background("/")
+    r = rtree("color", "e", "blue")
+    blue = background("/d/e")
+    check("rtree color tints a node", r.returncode == 0 and blue != plain and blue.startswith("#"),
+          (r.stderr, plain, blue))
+    check("and what is below it", background("/d/e/f") == blue)
+    check("but not what is above", background("/d") == plain)
+    rtree("new", "e/r")
+    time.sleep(1)
+    check("a new node inherits the color", background("/d/e/r") == blue)
+    rtree("color", "e/r", "red")
+    check("a node can have its own color", background("/d/e/r") not in (blue, plain))
+    rtree("color", "e/r", "off")
+    check("off goes back to the inherited one", background("/d/e/r") == blue)
+    check("bad colors are refused", rtree("color", "e", "blurple").returncode != 0)
+    rtree("color", "e", "off")
+    check("off at the top removes it", background("/d/e/f") == plain, (background("/d/e/f"), plain))
+
+
+def restart(server, before):
+    rex("server", "stop", check=False)
+    server.wait(20)
+    server = start()
+    alive = blocks()
+    lost = [p for p, b in before.items() if b not in alive]
+    check("every node survives a server restart", not lost, lost)
+    press("d")
+    solo("/d", "navigation works after a restart")
+
+    rex("block", "call", "-b", block("/d"), "write", json.dumps({"data": "exit\r"}))
+    time.sleep(1.5)
+    sessions = json.loads(rex("ls", "--json"))["sessions"]
+    check("closing the only pane on screen keeps the tree", len(sessions) == 2, sessions)
+    press("s")
+    solo("/", "and alt+s still works")
+    check("a closed node with children keeps its place", "/d" in state()["nodes"])
+    press("d")
+    solo("/d", "and gets a new terminal on the next visit")
+    return server
+
+
+def run(part):
+    server = start()
+    try:
+        if part == "tree":
+            server = restart(server, main())
+        else:
+            tree_map()
+        print(f"{part}: all passed")
+    finally:
+        subprocess.run(["rex", "-S", SOCK, "--autostart=false", "server", "stop"], capture_output=True, env=ENV)
+        try:
+            server.wait(10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+        if "--keep" in sys.argv:
+            print(ROOT)
+        else:
+            shutil.rmtree(ROOT)
+
+
+if __name__ == "__main__":
+    named = [a for a in sys.argv[1:] if a in ("tree", "map")]
+    if named:
+        run(named[0])
+    else:
+        shutil.rmtree(ROOT)
+        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map")]
+        sys.exit(max([p.wait() for p in parts]))

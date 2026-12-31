@@ -1,0 +1,115 @@
+# rex-tree
+
+An infinite tree of terminals in [Rex](https://www.superlogical.com/rex/docs), four children per node.
+
+## Install
+
+It needs macOS, Rex 1.0 or newer, and Python 3. It uses Rex's own Lua config and
+nothing else.
+
+```sh
+git clone https://github.com/sixhobbits/rex-tree
+cd rex-tree
+mkdir -p ~/.config/rex
+ln -s "$PWD/rex-tree.lua" ~/.config/rex/rex-tree.lua
+echo 'require("rex-tree")' >> ~/.config/rex/init.lua
+rex config reload
+```
+
+Then run "Tree: Open" from the command palette. To let coding agents see and
+drive the terminals below theirs, put `bin/rtree` on your `PATH` and link
+`skill/` into your agent's skills folder, such as `~/.claude/skills/rex-tree`.
+
+## Keys
+
+A group is a parent terminal, S, and up to four children, E R D F:
+
+        E R
+    S   D F
+
+| Key | Does |
+|---|---|
+| ⌥S | Go to the parent. From a parent, go up to the group it belongs to |
+| ⌥E ⌥R ⌥D ⌥F | Go to that child, creating it if the slot is empty |
+| ⌥⇧S | Make this terminal a parent: a new terminal takes its place as S, and what was running becomes its child E |
+| ⌥V | On a child that is a parent, open its group. Otherwise, show the whole group side by side, or one terminal at a time |
+| ⌥N | Name this terminal |
+| ⌥G | Map of the whole tree, to go anywhere in it |
+| ⌥/ | Search the tree by name, title or folder |
+
+The keys always mean the terminals of the group on screen, so ⌥R goes to the
+pane marked R and nothing else changes. If that child is itself a parent, ⌥V
+opens its group. Only ⌥⇧S adds a level. A parent whose
+children have all closed is an ordinary child again.
+
+Promoting keeps the name on the terminal that had it, and the colour on the
+whole group. Titles say where you are and what the keys reach. An unnamed node
+goes by its program's title, or its shell's folder.
+
+"Tree: Close Unused Terminals" closes nodes nothing was ever typed in.
+
+The command palette has "Tree: Open", "Tree: Name This Node" and "Tree: Color
+This Node and Below". The keys only
+act inside the Tree session; in other Rex sessions they reach the terminal.
+
+A parent has its name in big letters above it. That label is a pane of its own,
+running `rtree banner`, which keeps itself 5 rows high.
+
+## The map
+
+⌥G floats the whole tree over the panes, with each node's name, what it is
+doing and its state. The same letters move a cursor, without ⌥ and without
+moving any terminals: S goes up, E R D F go down. So `ssdef` is up two levels
+and down three in another branch, and Return jumps there. Backspace undoes a
+letter, the arrow keys move row by row, and Escape closes the map.
+
+⌥/, or / in the map, searches. Every word has to match a node's name, title,
+folder or the names above it; a few letters of a name in order are enough. Tab
+shows the result in the map.
+
+Unnamed shells in the home directory with nothing else below them fold into one
+row, and search leaves them out.
+
+## Colours
+
+`rtree color . blue` in a node tints its background and that of everything below
+it, including nodes created later. A node below can have a colour of its own, and
+`rtree color . off` goes back to the inherited one. The same command takes paths,
+so an agent can colour the nodes below it: `rtree color e r/d green`.
+
+## How it works
+
+Every node is one Rex block (a live terminal) in a session called Tree. The
+session has one window, the stage. Navigating moves blocks onto the stage and
+detaches the rest, which keep running. The overview therefore shows the real
+child terminals, not previews: click one and type. A split made by hand (⌘D)
+becomes the nearest free child the next time you navigate.
+
+`~/.local/state/rex-tree/tree.json` maps paths such as `/e/d` to block IDs and
+names. Only `rex-tree.lua` writes it. Rex keeps block IDs across a server
+restart, so the map stays valid.
+
+The map is a floating pane running `bin/rtree-map`. It asks the `tree_info`
+action what to show, and closes itself or jumps with `tree_map` and `tree_go`.
+
+`bin/rtree` is the agents' side. It finds its own node from `REX_BLOCK` and only
+shows what is below. That scope is a convention, not a sandbox: an agent that
+runs `rex` directly can still reach every terminal.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `rex-tree.lua` | The plugin: the tree, the keys and the actions |
+| `bin/rtree` | The command for agents, and the big name above a parent |
+| `bin/rtree-map` | The map and the search |
+| `skill/` | Tells a coding agent how to use `rtree` |
+| `test.py` | End-to-end tests |
+
+After changing the Lua, run `python3 test.py` (it uses its own throwaway Rex
+server), then `rex config reload`.
+
+## Licence
+
+MIT. The pixel font in `bin/rtree` is from Adafruit GFX, under the BSD licence in
+`LICENSE-font`. This is an independent project, not made by Superlogical.

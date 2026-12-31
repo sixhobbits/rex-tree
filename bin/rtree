@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""rtree: see and drive the part of the terminal tree below your own node.
+
+  rtree [ls]              your node and everything below it
+  rtree ls --json         the same, for programs
+  rtree read e/d [-n 80]  the last lines on that node's screen
+  rtree send e/d TEXT     type TEXT there and press Return
+  rtree transcript e/d    path of the Claude transcript there, and its subagents'
+  rtree new e/d [NAME]    create a node in the background, without moving the user
+  rtree name . NAME       name a node (. is your own)
+  rtree color e r/d blue  color nodes and everything below them; a name,
+                          #RRGGBB, or "off" to inherit from above again
+
+Paths are relative to your node: slots e, r, d, f, joined by "/". Nodes above
+or beside yours are out of scope, and rtree refuses them.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import tty
+
+STATE = os.path.join(
+    os.environ.get("REX_TREE_STATE_DIR") or os.path.expanduser("~/.local/state/rex-tree"),
+    "tree.json",
+)
+SLOTS = "erdf"
+NOT_A_NODE = 3  # exit status, to tell this apart from a failure
+COLORS = {
+    "red": "#e03c3c", "orange": "#f09628", "yellow": "#ebc832", "green": "#46be5a",
+    "blue": "#3c82f0", "purple": "#a064e6", "brown": "#966e46", "black": "#282828",
+    "white": "#f0f0f0", "pink": "#f082be", "cyan": "#46c8dc", "gray": "#8c8c8c",
+    "grey": "#8c8c8c", "off": "",
+}
+
+
+def die(message):
+    sys.exit(f"rtree: {message}")
+
+
+BANNER_ROWS = 5
+# A 5x7 pixel font for ASCII 32 to 126. Each byte is a column, top bit last.
+# From Adafruit GFX, Copyright (c) 2012 Adafruit Industries: see LICENSE-font.
+FONT = """
+0000000000 00005F0000 0007000700 147F147F14 242A7F2A12 2313086462 3649562050 0008070300
+001C224100 0041221C00 2A1C7F1C2A 08083E0808 0080703000 0808080808 0000606000 2010080402
+3E5149453E 00427F4000 7249494946 2141494D33 1814127F10 2745454539 3C4A494931 4121110907
+3649494936 464949291E 0000140000 0040340000 0008142241 1414141414 0041221408 0201590906
+3E415D594E 7C1211127C 7F49494936 3E41414122 7F4141413E 7F49494941 7F09090901 3E41415173
+7F0808087F 00417F4100 2040413F01 7F08142241 7F40404040 7F021C027F 7F0408107F 3E4141413E
+7F09090906 3E4151215E 7F09192946 2649494932 03017F0103 3F4040403F 1F2040201F 3F4038403F
+6314081463 0304780403 6159494D43 007F414141 0204081020 004141417F 0402010204 4040404040
+0003070800 2054547840 7F28444438 3844444428 384444287F 3854545418 00087E0902 18A4A49C78
+7F08040478 00447D4000 2040403D00 7F10284400 00417F4000 7C04780478 7C08040478 3844444438
+FC18242418 18242418FC 7C08040408 4854545424 04043F4424 3C4040207C 1C2040201C 3C4030403C
+4428102844 4C9090907C 4464544C44 0008364100 0000770000 0041360800 0201020402
+""".split()
+
+
+def not_a_node():
+    print("rtree: this terminal is not a node of the tree", file=sys.stderr)
+    sys.exit(NOT_A_NODE)
+
+
+def rex(*args):
+    r = subprocess.run(["rex", *args], capture_output=True, text=True)
+    if r.returncode:
+        die(r.stderr.strip() or f"rex {args[0]} failed")
+    return r.stdout
+
+
+def block_call(block, method, args=None):
+    out = rex("block", "call", "-b", block, method, *([json.dumps(args)] if args else []))
+    return json.loads(out) if out.strip() else {}
+
+
+class Tree:
+    def __init__(self):
+        try:
+            with open(STATE) as f:
+                self.state = json.load(f)
+        except FileNotFoundError:
+            not_a_node()
+        self.nodes = self.state["nodes"]
+        me = os.environ.get("REX_BLOCK", "")
+        self.me = next((p for p, n in self.nodes.items() if me and n["block"] == me), None)
+        if self.me is None:
+            not_a_node()
+        listed = json.loads(rex("api", "call", "-s", self.state["session_id"], "session.list_blocks"))
+        self.live = {b["block_id"] for b in listed["blocks"]}
+
+    def resolve(self, path):
+        """Turn a path relative to this node into a full one, never leaving it."""
+        parts = [p for p in path.split("/") if p not in ("", ".")]
+        if path.startswith("/") or any(p not in SLOTS or len(p) != 1 for p in parts):
+            die(f"{path!r} is not a path below your node (use e, r, d, f, such as e/d)")
+        return "/".join([self.me.rstrip("/"), *parts]) or "/"
+
+    def block(self, path):
+        full = self.resolve(path)
+        node = self.nodes.get(full)
+        if not node or node["block"] not in self.live:
+            die(f"no terminal at {path}")
+        return node["block"]
+
+    def below(self):
+        prefix = self.me.rstrip("/") + "/"
+        order = lambda p: [SLOTS.index(s) for s in p.split("/") if s]
+        return sorted((p for p in self.nodes if p == self.me or p.startswith(prefix)), key=order)
+
+    def describe(self, full):
+        node = self.nodes[full]
+        rel = full[len(self.me.rstrip("/")):].strip("/") or "."
+        info = {"path": rel, "name": node.get("name"), "color": node.get("color"),
+                "alive": node["block"] in self.live}
+        if info["alive"]:
+            info["cwd"] = (block_call(node["block"], "process").get("foreground") or {}).get("cwd")
+            info["title"] = block_call(node["block"], "title").get("title")
+            info["status"] = [
+                {k: r.get(k) for k in ("app", "state", "msg") if r.get(k)}
+                for r in block_call(node["block"], "program_status").get("records") or []
+            ]
+            info["transcript"] = transcript(node["block"])
+        return info
+
+
+def transcript(block):
+    """The Claude transcript of the session running in a block, if any."""
+    for record in block_call(block, "program_resume_records").get("records") or []:
+        command = record.get("command") or record.get("reported_command") or []
+        if "--resume" in command[:-1]:
+            session = command[command.index("--resume") + 1]
+            found = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{glob.escape(session)}.jsonl"))
+            if found:
+                return found[0]
+    return None
+
+
+def cmd_ls(tree, args):
+    infos = [tree.describe(p) for p in tree.below()]
+    if args.json:
+        print(json.dumps(infos, indent=2))
+        return
+    for i in infos:
+        depth = 0 if i["path"] == "." else i["path"].count("/") + 1
+        state = ", ".join(" ".join(s.values()) for s in i.get("status") or [])
+        parts = [i["name"], i.get("title") if i["alive"] else "(no terminal)", i.get("cwd"), state and f"[{state}]"]
+        print("  " * depth + i["path"] + "  " + " · ".join(p for p in parts if p))
+
+
+def cmd_read(tree, args):
+    text = rex("capture", "-b", tree.block(args.path), "--trim", "--unwrap")
+    print("\n".join(text.splitlines()[-args.lines:]))
+
+
+def cmd_send(tree, args):
+    if tree.resolve(args.path) == tree.me:
+        die("that is your own terminal")
+    block = tree.block(args.path)
+    rex("send", "-b", block, "--", args.text)
+    rex("send-key", "-b", block, "enter")
+
+
+def cmd_transcript(tree, args):
+    path = transcript(tree.block(args.path))
+    if not path:
+        die(f"no Claude session is running at {args.path}")
+    print(path)
+    for sub in sorted(glob.glob(glob.escape(path[: -len(".jsonl")]) + "/subagents/**/*.jsonl", recursive=True)):
+        print(sub)
+
+
+def cmd_new(tree, args):
+    full = tree.resolve(args.path)
+    payload = {"path": full, **({"name": args.name} if args.name else {})}
+    rex("do", "-s", tree.state["session_id"], "tree_new", "--args", json.dumps(payload))
+    print(f"created {args.path}")
+
+
+def cmd_name(tree, args):
+    rex("do", "-s", tree.state["session_id"], "tree_name", "--args", json.dumps({"path": tree.resolve(args.path), "name": args.name}))
+
+
+def cmd_color(tree, args):
+    color = COLORS.get(args.color.lower(), args.color)
+    if color and not re.fullmatch("#[0-9a-fA-F]{6}", color):
+        die(f"unknown color {args.color!r}: use {', '.join(COLORS)} or #RRGGBB")
+    paths = [tree.resolve(p) for p in args.paths]
+    for path in paths:
+        if path not in tree.nodes:
+            die(f"no node at {path}")
+    for path in paths:
+        rex("do", "-s", tree.state["session_id"], "tree_color", "--args", json.dumps({"path": path, "color": color}))
+
+
+def cmd_slot(args):
+    """Fill an empty square of the overview. Run by rex-tree.lua."""
+    key = args.slot.upper()
+    print(f"\x1b[?25l\x1b[2J\x1b[H\n  \x1b[2mempty\x1b[0m   \x1b[1m⌥{key}\x1b[0m \x1b[2mcreates a terminal here\x1b[0m", flush=True)
+    signal.pause()
+
+
+def big(text, width):
+    """Text in the pixel font, two pixels to a character cell, or None if too wide."""
+    columns = []
+    for ch in text:
+        glyph = bytes.fromhex(FONT[ord(ch) - 32])
+        columns += (glyph.strip(b"\0") or b"\0\0") + b"\0"
+    if not text or len(columns) + 2 > width:
+        return None
+    return ["".join(" ▀▄█"[c >> row & 3] for c in columns) for row in (0, 2, 4, 6)]
+
+
+def banner_ink(color):
+    """The group's color, darkened when Rex is light so that it stands out."""
+    if not color:
+        return "\x1b[1m"
+    shown = subprocess.run(["defaults", "read", "com.superlogical.rex", "Workspace.appearance"],
+                           capture_output=True, text=True).stdout.strip()
+    scale = 1 if shown == "dark" else 0.7
+    return "\x1b[38;2;%d;%d;%dm" % tuple(int(int(color[i:i + 2], 16) * scale) for i in (1, 3, 5))
+
+
+def draw_banner(state, width):
+    nodes, group = state["nodes"], state["group"]
+    name = nodes.get(group, {}).get("name") or ("Command" if group == "/" else None)
+    text = name or group[-1].upper()
+    color, path = None, group
+    while not color and path:
+        color = nodes.get(path, {}).get("color")
+        path = "" if path == "/" else path.rpartition("/")[0] or "/"
+    plain = "".join(c for c in text if " " <= c <= "~").strip()
+    lines = big(plain, width) or ["", "\x1b[1m" + text[: max(1, width - 2)]]
+    if not name:
+        lines[2] += "\x1b[0;2m   no name yet"
+    ink = banner_ink(color)
+    sys.stdout.write("\x1b[?25l\x1b[?7l\x1b[0m\x1b[2J\x1b[H"
+                     + "\r\n".join(f" {ink}{line}\x1b[0m" for line in lines))
+    sys.stdout.flush()
+
+
+def cmd_banner():
+    """The group's name in big letters, above its parent. Run by rex-tree.lua."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)
+    tty.setcbreak(0)
+    drawn, tried = None, None
+    while True:
+        select.select([0], [], [], 0.2)
+        termios.tcflush(0, termios.TCIFLUSH)
+        size = os.get_terminal_size(0)
+        try:
+            with open(STATE) as f:
+                state = json.load(f)
+        except (FileNotFoundError, ValueError):
+            continue
+        if state.get("banner") != os.environ.get("REX_BLOCK"):
+            continue
+        key = (state["group"], state["nodes"], size)
+        if key != drawn:
+            draw_banner(state, size.columns)
+            drawn = key
+        on_stage = state["current"] == state["group"]
+        attempt = (state["current"], state.get("staged"), size)
+        if on_stage and size.lines != BANNER_ROWS and attempt != tried:
+            hold_height(state, size.lines)
+            tried = attempt
+
+
+def hold_height(state, rows):
+    """Autobalance and window resizes change the height. Put it back."""
+    session, me = state["session_id"], state["banner"]
+    parent = state["nodes"][state["current"]]["block"]
+    run = lambda *a: subprocess.run(["rex", *a], capture_output=True, text=True).stdout
+    try:
+        view = json.loads(run("api", "call", "-s", session, "session.view"))
+        below = json.loads(run("block", "call", "-b", parent, "size"))["rows"]
+    except (ValueError, KeyError):
+        return  # moved off the stage meanwhile
+
+    def find(n):
+        s = n.get("split")
+        if not s:
+            return None
+        if s["before"].get("block_id") == me:
+            return s["ratio"]
+        return find(s["before"]) or find(s["after"])
+    ratio = next(filter(None, (find(l["layout"]) for w in view["windows"] for l in w["layers"])), None)
+    if ratio:
+        # Pane headers take up about two rows each.
+        ratio += (BANNER_ROWS - rows) / (rows + below + 4)
+        run("do", "-s", session, "tree_banner", "--args", json.dumps({"ratio": ratio}))
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="rtree", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd")
+    ls = sub.add_parser("ls")
+    ls.add_argument("--json", action="store_true")
+    read = sub.add_parser("read")
+    read.add_argument("path")
+    read.add_argument("-n", "--lines", type=int, default=80)
+    send = sub.add_parser("send")
+    send.add_argument("path")
+    send.add_argument("text")
+    tr = sub.add_parser("transcript")
+    tr.add_argument("path")
+    new = sub.add_parser("new")
+    new.add_argument("path")
+    new.add_argument("name", nargs="?")
+    name = sub.add_parser("name")
+    name.add_argument("path")
+    name.add_argument("name")
+    color = sub.add_parser("color")
+    color.add_argument("paths", nargs="+", metavar="path")
+    color.add_argument("color")
+    slot = sub.add_parser("slot")
+    slot.add_argument("slot", choices=list(SLOTS))
+    sub.add_parser("banner")
+    args = p.parse_args(sys.argv[1:] or ["ls"])
+    if args.cmd == "slot":
+        cmd_slot(args)
+    elif args.cmd == "banner":
+        cmd_banner()
+    else:
+        globals()[f"cmd_{args.cmd}"](Tree(), args)
+
+
+if __name__ == "__main__":
+    main()
