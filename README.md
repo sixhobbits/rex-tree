@@ -2,6 +2,11 @@
 
 An infinite tree of terminals in [Rex](https://www.superlogical.com/rex/docs), four children per node.
 
+[![The map of the tree, with the keys S S D E F pressed](demo.jpg)](demo.mp4)
+
+[Watch the demo](demo.mp4) (79 seconds, with sound). It is an animation: the map
+and search screens come from the real program, and the projects are invented.
+
 ## Install
 
 It needs macOS, Rex 1.0 or newer, and Python 3. It uses Rex's own Lua config and
