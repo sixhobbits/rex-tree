@@ -98,8 +98,8 @@ so an agent can colour the nodes below it: `rtree color e r/d green`.
 
 ## Agents
 
-An agent in a node uses `rtree` to list, read, message, create and colour the
-nodes below its own.
+An agent in a node uses `rtree` to list, read, message, create, move and colour
+the nodes below its own.
 
 ![The rtree command in the Tidewell docs node: listing its children, reading one, and creating another](screenshots/agent.png)
 
@@ -109,6 +109,12 @@ keeps quick questions and hands project work down: to a child on the same
 subject if there is one, or else to a new node with a written brief. A pane that
 is already on the subject, or was started with a brief, does the work itself. If
 all four slots are taken, the new node goes below the closest match.
+
+`rtree move e/d r/f` moves a node and everything below it to an empty slot. Only
+paths change: the terminals keep running, with their names and own colours, and
+inherited colours follow the new parent. The screen stays as it is, except that
+a group on screen gains or loses the square. If you are typing in the child that
+leaves, the screen goes with it to its new group.
 
 ## How it works
 

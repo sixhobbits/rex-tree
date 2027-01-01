@@ -7,6 +7,8 @@
   rtree send e/d TEXT     type TEXT there and press Return
   rtree transcript e/d    path of the Claude transcript there, and its subagents'
   rtree new e/d [NAME]    create a node in the background, without moving the user
+  rtree move e/d r/f      move a node and everything below it to an empty slot;
+                          its terminals keep running
   rtree name . NAME       name a node (. is your own)
   rtree color e r/d blue  color nodes and everything below them; a name,
                           #RRGGBB, or "off" to inherit from above again
@@ -183,6 +185,14 @@ def cmd_new(tree, args):
     print(f"created {args.path}")
 
 
+def cmd_move(tree, args):
+    source, target = tree.resolve(args.source), tree.resolve(args.target)
+    if source == tree.me:
+        die("that is your own node")
+    rex("do", "-s", tree.state["session_id"], "tree_move", "--args", json.dumps({"from": source, "to": target}))
+    print(f"moved {args.source} to {args.target}")
+
+
 def cmd_name(tree, args):
     rex("do", "-s", tree.state["session_id"], "tree_name", "--args", json.dumps({"path": tree.resolve(args.path), "name": args.name}))
 
@@ -315,6 +325,9 @@ def main():
     new = sub.add_parser("new")
     new.add_argument("path")
     new.add_argument("name", nargs="?")
+    move = sub.add_parser("move")
+    move.add_argument("source", metavar="from")
+    move.add_argument("target", metavar="to")
     name = sub.add_parser("name")
     name.add_argument("path")
     name.add_argument("name")

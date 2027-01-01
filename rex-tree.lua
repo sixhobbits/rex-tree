@@ -476,6 +476,30 @@ local function show(st, live, path, view, focus_path, group)
   relabel(st, live_blocks(st))
 end
 
+-- Lay a group out again beside its children, because one came or went. The focus
+-- stays on the same terminal, or on the same square if that was an empty one.
+local function restage(st, live, path, focused)
+  local slot = (st.empty or {})[focused]
+  show(st, live, path, true, nil, path)
+  if slot then
+    local n = st.nodes[child(path, slot)]
+    focused = n and n.block
+    for id, s in pairs(st.empty) do
+      if s == slot then focused = id end
+    end
+  end
+  local now = live_blocks(st)[focused]
+  if now and now.window_id then must(call(st, "focus_block", { block_id = focused })) end
+end
+
+-- The block that has the focus in the Tree session.
+local function focused_block(st)
+  local v = must(call(st, "view"))
+  for _, w in ipairs(v.windows) do
+    if w.window_id == v.active_window_id then return w.focused_block_id end
+  end
+end
+
 -- Open the tree's state, creating the session the first time.
 local function open()
   local st = load_state()
@@ -785,16 +809,52 @@ rex.action{
     local block = ensure(st, live, path)
     st.nodes[path].name = args.name
     if parent(path) == st.current and st.staged then
-      local v = must(call(st, "view"))
-      local focused
-      for _, w in ipairs(v.windows) do
-        if w.window_id == v.active_window_id then focused = here(st, w.focused_block_id) end
-      end
-      show(st, live, st.current, true, focused)
+      restage(st, live, st.current, focused_block(st))
     end
     save_state(st)
     paint(st)
     return { path = path, block_id = block }
+  end,
+}
+
+rex.action{
+  name = "tree_move", title = "Tree: Move a Node and Everything Below It",
+  description = "Changes only paths: every terminal keeps running, with its name and own color.",
+  args = { from = "string", to = "string" },
+  run = function(_, args)
+    local from, to = check_path(args.from), check_path(args.to)
+    local st = open()
+    local live = live_blocks(st)
+    prune(st, live)
+    if from == "/" then error("the top of the tree can't move", 0) end
+    if not exists(st, live, from) then error("no node at " .. from, 0) end
+    if exists(st, live, to) then error(to .. " already exists", 0) end
+    if (to .. "/"):sub(1, #from + 1) == from .. "/" then error(to .. " is inside " .. from, 0) end
+    if not exists(st, live, parent(to)) then error("no node at " .. parent(to), 0) end
+
+    local function moved(path)
+      if path and (path .. "/"):sub(1, #from + 1) == from .. "/" then return to .. path:sub(#from + 1) end
+      return path
+    end
+    local nodes = {}
+    for path, n in pairs(st.nodes) do nodes[moved(path)] = n end
+    -- One terminal alone on the stage keeps its place. If it is the one that
+    -- moved, its group is now the one above its new path.
+    local alone_in_group = st.current == from and st.group ~= from
+    st.nodes, st.current, st.map_at = nodes, moved(st.current), moved(st.map_at)
+    st.group = alone_in_group and parent(to) or moved(st.group)
+
+    if st.staged and (parent(from) == st.current or parent(to) == st.current) then
+      -- The group on the stage lost or gained a child. If the user is in the
+      -- terminal that left, go with it, so that typing still reaches it.
+      local focused = focused_block(st)
+      local follow = nodes[to] and nodes[to].block == focused
+      restage(st, live, follow and parent(to) or st.current, focused)
+    end
+    save_state(st)
+    relabel(st, live_blocks(st))
+    paint(st)
+    return { path = to }
   end,
 }
 

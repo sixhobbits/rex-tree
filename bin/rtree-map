@@ -426,9 +426,7 @@ def main():
                     view.key(key)
                 view.draw(size)
             elif time.monotonic() - updated > REFRESH:
-                at = view.tree.at
                 view.tree.refresh()
-                view.tree.at = at
                 while view.cursor not in view.tree.nodes:
                     view.cursor = parent(view.cursor)
                 view.history = [h for h in view.history if h[0] in view.tree.nodes]

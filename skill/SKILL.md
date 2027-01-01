@@ -17,6 +17,7 @@ rtree read e/d -n 80      # the end of that terminal's screen
 rtree transcript e        # its Claude transcript, then its subagents'
 rtree send e 'run tests'  # type there and press Return
 rtree new r 'api tests'   # new node in the background; the user's view stays put
+rtree move e/d r/f        # move that node and all below it to an empty slot
 rtree name . 'hobby'      # name your own node
 rtree color e r/d blue    # color those nodes and everything below them
 rtree color e off         # back to the color inherited from above
@@ -65,6 +66,8 @@ Read its screen to see that it started, and tell the user where the work went.
 - `send` types into whatever is running there. Read the screen first, and only
   send to hand down a task as above, or when the user asked for something that
   needs it.
+- `move` only when the user asks to rearrange the tree. Terminals keep running,
+  but paths change: run `rtree` again before using one.
 - To color panes by project, run `rtree ls --json` and pick nodes by `cwd`,
   `name` and `title`. Color the highest node that covers only that project: new
   nodes below it get the color too. Colors: red orange yellow green blue purple

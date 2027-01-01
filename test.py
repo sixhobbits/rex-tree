@@ -2,7 +2,7 @@
 """End-to-end test of rex-tree against a throwaway Rex server.
 
 Runs its own server, socket and state directory, so the real one is untouched.
-The parts, "tree", "map" and "fold", run at the same time. Name one to run only that.
+The parts, "tree", "map", "move" and "fold", run at the same time. Name one to run only that.
 """
 import importlib.machinery
 import importlib.util
@@ -25,6 +25,22 @@ ENV["REX_SERVER"] = SOCK  # panes inherit it, or their rex commands would reach 
 PROMOTE = "shift+alt"
 KEYS = {"e": ("key_e", 101), "r": ("key_r", 114), "d": ("key_d", 100), "f": ("key_f", 102),
         "v": ("key_v", 118), "s": ("key_s", 115)}
+
+
+ASK_BACKGROUND = """import os, re, select, sys, termios, tty
+fd = os.open("/dev/tty", os.O_RDWR)
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+os.write(fd, b"\\x1b]11;?\\x1b\\\\")
+got = b""
+while select.select([fd], [], [], 1)[0] and not got.endswith((b"\\x07", b"\\x1b\\\\")):
+    got += os.read(fd, 100)
+termios.tcsetattr(fd, termios.TCSANOW, old)
+m = re.search(rb"rgb:(..)..?/(..)..?/(..)", got)
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write("#" + b"".join(m.groups()).decode() if m else repr(got))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+"""
 
 
 def rex(*args, check=True, env=ENV):
@@ -368,6 +384,144 @@ def tree_map():
     check("opening it again closes it", box not in all_blocks(), state())
 
 
+def move():
+    rex("new", "Other")
+    rex("do", "tree_open", check=False)
+    session = state()["session_id"]
+    do = lambda action, **args: rex("do", "-s", session, action, "--args", json.dumps(args))
+    for path, name in (("/d", "Area"), ("/d/e", "Docs"), ("/d/e/f", "Deep"), ("/d/e/f/r", "Deeper"),
+                       ("/d/e/f/r/d", "Deepest"), ("/d/r", "Api"), ("/f", "Else")):
+        do("tree_new", path=path, name=name)
+    do("tree_color", path="/d/e", color="#3c82f0")
+    do("tree_color", path="/d/e/f/r", color="#e03c3c")
+    do("tree_go", path="/f", view=False)
+    time.sleep(1.5)
+    pids = lambda: {b: json.loads(rex("block", "call", "-b", b, "process"))["child"]["pid"]
+                    for b in (n["block"] for n in state()["nodes"].values())}
+    started = pids()
+
+    def rtree(at, *args):
+        return subprocess.run([f"{HERE}/bin/rtree", *args], capture_output=True, text=True,
+                              env={**ENV, "REX_BLOCK": at})
+    area = block("/d")
+
+    def moves(source, target, at=area):
+        """Move, and check that the nodes are the same ones at the expected paths."""
+        me = next(p for p, n in state()["nodes"].items() if n["block"] == at).rstrip("/")
+        old, new, was = f"{me}/{source}", f"{me}/{target}", state()["nodes"]
+        r = rtree(at, "move", source, target)
+        want = {new + p[len(old):] if (p + "/").startswith(old + "/") else p: n for p, n in was.items()}
+        check(f"rtree move {source} {target} changes only paths",
+              r.returncode == 0 and state()["nodes"] == want, (r.stderr, state(), want))
+
+    # Refusals leave the state file as it was.
+    with open(f"{ROOT}/tree/tree.json") as f:
+        saved = f.read()
+    for source, target, why, words in (
+            ("d", "f", "a source that doesn't exist", "no node"),
+            (".", "f", "the caller's own node", "your own node"),
+            ("e", "r", "a target that is taken", "already exists"),
+            ("e", "e", "a node onto itself", "already exists"),
+            ("e", ".", "a move onto the caller", "already exists"),
+            ("e", "f/d", "a target with no parent", "no node"),
+            ("e", "e/d", "a target inside the source", "inside"),
+            ("e", "e/f/r/e", "a target deep inside the source", "inside"),
+            ("/f", "f", "a source outside the caller's scope", "not a path"),
+            ("e", "../e", "a target outside the caller's scope", "not a path")):
+        r = rtree(area, "move", source, target)
+        with open(f"{ROOT}/tree/tree.json") as f:
+            check(f"rtree move refuses {why}", r.returncode and words in r.stderr and f.read() == saved, r.stderr)
+    r = subprocess.run(["rex", "-S", SOCK, "do", "-s", session, "tree_move", "--args",
+                        '{"from": "/", "to": "/e"}'], capture_output=True, text=True, env=ENV)
+    check("and the top of the tree never moves", r.returncode and block("/") and "/e" not in state()["nodes"], r)
+
+    # A deep subtree, off the screen.
+    deep = block("/d/e/f/r/d")
+    with open(f"{ROOT}/bg.py", "w") as f:
+        f.write(ASK_BACKGROUND)
+    plain, blue, red = background("/f"), background("/d/e/f"), background("/d/e/f/r/d")
+    check("the colors differ to start with", len({plain, blue, red}) == 3, (plain, blue, red))
+    before = stage()
+    moves("e/f", "r/d")
+    check("the whole subtree moved", block("/d/r/d/r/d") == deep and "/d/e/f" not in state()["nodes"], state())
+    check("the user's view is the same", stage() == before, (before, stage()))
+    check("inherited colors follow the new parent, and own ones stay",
+          background("/d/r/d") == plain and background("/d/r/d/r/d") == red)
+    out = json.loads(rtree(block("/d/r/d"), "ls", "--json").stdout)
+    check("rtree in a moved terminal finds its node", [n["path"] for n in out] == [".", "r", "r/d"], out)
+    rtree(block("/d/r/d"), "send", "r/d", "echo $((40+2))x")
+    time.sleep(1)
+    check("and reaches what is below it", "42x" in rtree(block("/d/r/d"), "read", "r/d").stdout)
+
+    # One terminal on the screen, which moves itself, then with its parent.
+    do("tree_go", path="/d/r/d/r/d")
+    before = stage()
+    moves("r/d/r/d", "f")
+    after = stage()
+    check("a moved terminal stays on screen with the focus", after[:2] == before[:2] and after[3] == 1, after)
+    check("its titles are corrected", after[2] == "Command › Area › Deepest" and "S Area" in label("/d/f")
+          and "E Docs" in label("/d/f"), (after[2], label("/d/f")))
+    check("and its group is the new one", (state()["current"], state()["group"]) == ("/d/f", "/d"), state())
+    root = block("/")
+    moves("d", "r", at=root)
+    check("moving the group around it keeps it on screen", stage()[:2] == before[:2]
+          and (state()["current"], state()["group"]) == ("/r/f", "/r"), state())
+    press("e")
+    solo("/r/e", "the keys work in the moved group")
+
+    # A group on the screen.
+    do("tree_go", path="/r", view=True)
+    before = stage()
+    moves("r", "d", at=root)
+    after = stage()
+    check("moving the group on screen changes no pane", after[:2] == before[:2] and state()["group"] == "/d", after)
+    squares = lambda: {s: b for b, s in state()["empty"].items()}
+    where = {s: before[0][b] for s, b in {**squares(), **{s: block(f"/d/{s}") for s in "erf"}}.items()}
+    press("e")
+    gone = block("/d/r")
+    moves("d/r", "f/e", at=root)
+    rects, focus, _, windows = stage()
+    check("a group that loses a child shows an empty square there", len(rects) == 5 and windows == 1
+          and gone not in rects and rects.get(squares().get("r")) == where["r"], (rects, where))
+    check("  with the focus where it was", focus == block("/d/e"), focus)
+    moves("f/e", "d/d", at=root)
+    rects, focus, *_ = stage()
+    check("a group that gains a child shows it in its square", len(rects) == 5
+          and rects.get(gone) == where["d"] and focus == block("/d/e"), (rects, where))
+    check("  with its name and what is inside", label("/d/d") == "⌥D  Api  (1 inside)", label("/d/d"))
+    moves("d/d", "d/r", at=root)
+    rects, focus, *_ = stage()
+    check("a child that changes slots changes squares", rects.get(gone) == where["r"]
+          and squares().get("d") and focus == block("/d/e"), (rects, where))
+
+    here = block("/d/e")
+    moves("d/e", "f/r", at=root)
+    rects, focus, *_ = stage()
+    check("the screen follows a child that the user is in", focus == here and len(rects) == 5
+          and block("/f") in rects and state()["current"] == state()["group"] == "/f", (rects, state()))
+    overview("/f", "/f", "s", "and the keys work there")
+    moves("f/r", "d/e", at=root)
+    rects, focus, *_ = stage()
+    check("a group that loses its last child stays on screen", focus == block("/f") and len(rects) == 5
+          and len(squares()) == 4 and here not in rects, (rects, state()))
+
+    # With the map open over the group that changes.
+    box = open_map()
+    map_shows(box, "Docs")
+    moves("d/e", "f/d", at=root)
+    check("the map stays open, with the focus", state()["map"] == box and stage()[1] == box, state())
+    rex("do", "-s", session, "tree_map", "--args", "{}")
+    check("no square is left behind", all_blocks() == {n["block"] for n in state()["nodes"].values()}
+          | set(state()["empty"]) | {state()["banner"]}, state())
+
+    nodes = state()["nodes"]
+    rex("config", "reload")
+    do("tree_go", path="/d/r/d/r")
+    check("the tree is the same after a reload", state()["nodes"] == nodes and
+          [n["path"] for n in json.loads(rtree(block("/d/r/d"), "ls", "--json").stdout)] == [".", "r"], state())
+    check("no terminal was restarted or closed", pids() == started, (pids(), started))
+
+
 def big_map(at="/e/e/e/e"):
     """The map program, in this process, on an invented tree of 105 panes in 6 levels."""
     sys.dont_write_bytecode = True
@@ -474,20 +628,7 @@ def background(path):
 
 def colors(rtree):
     with open(f"{ROOT}/bg.py", "w") as f:
-        f.write("""import os, re, select, sys, termios, tty
-fd = os.open("/dev/tty", os.O_RDWR)
-old = termios.tcgetattr(fd)
-tty.setraw(fd)
-os.write(fd, b"\\x1b]11;?\\x1b\\\\")
-got = b""
-while select.select([fd], [], [], 1)[0] and not got.endswith((b"\\x07", b"\\x1b\\\\")):
-    got += os.read(fd, 100)
-termios.tcsetattr(fd, termios.TCSANOW, old)
-m = re.search(rb"rgb:(..)..?/(..)..?/(..)", got)
-with open(sys.argv[1] + ".tmp", "w") as f:
-    f.write("#" + b"".join(m.groups()).decode() if m else repr(got))
-os.rename(sys.argv[1] + ".tmp", sys.argv[1])
-""")
+        f.write(ASK_BACKGROUND)
     plain = background("/")
     r = rtree("color", "e", "blue")
     blue = background("/d/e")
@@ -538,6 +679,8 @@ def run(part):
     try:
         if part == "tree":
             server = restart(server, main())
+        elif part == "move":
+            move()
         else:
             tree_map()
         print(f"{part}: all passed")
@@ -554,10 +697,10 @@ def run(part):
 
 
 if __name__ == "__main__":
-    named = [a for a in sys.argv[1:] if a in ("tree", "map", "fold")]
+    named = [a for a in sys.argv[1:] if a in ("tree", "map", "move", "fold")]
     if named:
         run(named[0])
     else:
         shutil.rmtree(ROOT)
-        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "fold")]
+        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "move", "fold")]
         sys.exit(max([p.wait() for p in parts]))
