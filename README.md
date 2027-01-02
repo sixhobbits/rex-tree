@@ -142,6 +142,31 @@ action what to show, and closes itself or jumps with `tree_map` and `tree_go`.
 shows what is below. That scope is a convention, not a sandbox: an agent that
 runs `rex` directly can still reach every terminal.
 
+## Memory use
+
+One snapshot of a busy tree in daily use, with Rex 1.0.2 on an M1 Max MacBook Pro
+with 64 GB of memory (2 January 2027): 171 terminals, 84 of them with a coding
+agent. 15 of those were working and the rest waiting, mostly finished.
+
+| What | Processes | Memory |
+|---|---:|---:|
+| Rex app | 1 | 236 MB |
+| Rex server | 1 | 89 MB |
+| rex-tree (the name above the parent on screen) | 1 | under 10 MB |
+| Login and shell processes, for all 171 terminals | 384 | 1.1 GB |
+| Claude Code | 73 | 9.3 GB |
+| Codex | 18 | 1.4 GB |
+| Antigravity | 2 | 0.3 GB |
+
+So Rex and rex-tree take about 330 MB, a terminal about 7 MB, and the agents
+nearly all the rest. A Claude Code process used 126 MB in the middle case, from
+42 to 207 MB, and keeps its memory while it waits.
+
+The figures are the MEM column of `top`, which includes compressed memory. They
+leave out what the agents had started, such as builds, dev servers and emulators,
+which came to another 10 GB. The Mac was short of memory at the time, with other
+apps and virtual machines open as well.
+
 ## Files
 
 | File | What it is |
