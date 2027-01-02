@@ -2,7 +2,8 @@
 """End-to-end test of rex-tree against a throwaway Rex server.
 
 Runs its own server, socket and state directory, so the real one is untouched.
-The parts, "tree", "map", "move" and "fold", run at the same time. Name one to run only that.
+The parts, "tree", "map", "move", "start" and "fold", run at the same time. Name one to
+run only that.
 """
 import importlib.machinery
 import importlib.util
@@ -670,17 +671,98 @@ def restart(server, before):
     return server
 
 
+def start_agents():
+    """rtree start, with a stand-in for claude that writes down how it was run."""
+    home, work = f"{ROOT}/home", f"{ROOT}/a folder"
+    for folder in (f"{ROOT}/bin", f"{home}/.claude/projects/x", work):
+        os.makedirs(folder)
+    with open(f"{ROOT}/bin/claude", "w") as f:
+        f.write(f"#!{sys.executable}\nimport json, os, sys\n"
+                f"with open('{ROOT}/ran.tmp', 'w') as f: json.dump([os.getcwd(), sys.argv[1:]], f)\n"
+                f"os.rename('{ROOT}/ran.tmp', '{ROOT}/ran')\n")
+    os.chmod(f"{ROOT}/bin/claude", 0o755)
+    rex("new", "Other")
+    rex("do", "tree_open", check=False)
+    # This process plays the parent's claude, so its ID is above rtree's.
+    env = {**ENV, "HOME": home, "REX_BLOCK": block("/"), "CLAUDE_PID": str(os.getpid()),
+           "CLAUDE_CODE_SESSION_ID": "parent"}
+
+    def prompt(mode, at="2999-01-01T00:00:00.000Z"):
+        return {"type": "user", "timestamp": at, "permissionMode": mode}
+
+    def change(mode):
+        return {"type": "permission-mode", "permissionMode": mode}
+
+    def rtree(records, *args, **extra):
+        with open(f"{home}/.claude/projects/x/parent.jsonl", "w") as f:
+            f.writelines(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
+        if os.path.exists(f"{ROOT}/ran"):
+            os.remove(f"{ROOT}/ran")
+        return subprocess.run([f"{HERE}/bin/rtree", "start", *args], capture_output=True, text=True,
+                              env={**env, **extra})
+
+    def ran():
+        wait_for("claude runs", lambda: os.path.exists(f"{ROOT}/ran"))
+        with open(f"{ROOT}/ran") as f:
+            return json.load(f)
+
+    old = "2001-01-01T00:00:00.000Z"
+    hard = "It's \"quoted\" $(touch no) `x` \\ ; and\na second line " + "long " * 300
+    for path, records, mode, what in (
+            ("e", [prompt("auto")], "auto", "auto"),
+            ("e/e", [prompt("bypassPermissions")], "bypassPermissions", "bypass"),
+            ("e/r", [prompt("default")], "manual", "manual, which transcripts call default"),
+            ("e/d", [prompt("bypassPermissions"), change("auto")], "auto", "a mode changed since the last prompt"),
+            ("e/f", [prompt("bypassPermissions", old), change("bypassPermissions"), prompt("auto")], "auto",
+             "a resumed session that used to have more")):
+        r = rtree(records, path, "My job", work, hard)
+        check_quietly("rtree start works", r.returncode == 0, r.stderr)
+        where, argv = ran()
+        check(f"the child gets its parent's mode: {what}", argv == [f"--permission-mode={mode}", "--name=My job", hard]
+              and os.path.realpath(work) == where, (where, argv))
+    check("the node has the name", state()["nodes"]["/e/e"]["name"] == "My job", state())
+    rtree([prompt("plan")], "r", "Fork", work, "go on", "--model", "opus", "--fork", "abc")
+    check("a model and a session to fork are passed on", ran()[1] == [
+        "--permission-mode=plan", "--name=Fork", "--model=opus", "--resume=abc", "--fork-session", "go on"], ran())
+
+    nodes = state()["nodes"]
+    for what, records, args, extra in (
+            ("from a shell with no Claude above it", [prompt("auto")], (), {"CLAUDE_PID": "", "CLAUDE_CODE_SESSION_ID": ""}),
+            ("when the variables are left over from another session", [prompt("bypassPermissions")], (), {"CLAUDE_PID": "99999999"}),
+            ("when no mode is recorded", [], (), {}),
+            ("when the only record is from before a resume",
+             [prompt("bypassPermissions", old), change("bypassPermissions")], (), {}),
+            ("a permission option", [prompt("auto")], ("--permission-mode", "bypassPermissions"), {}),
+            ("the option to skip permissions", [prompt("auto")], ("--dangerously-skip-permissions",), {})):
+        r = rtree(records, "d", "No", work, "go", *args, **extra)
+        check(f"rtree start refuses {what}", r.returncode and state()["nodes"] == nodes, (r, state()))
+    r = rtree([prompt("auto")], "d", "No", work, "--", "--dangerously-skip-permissions")
+    check("and a prompt that is an option", r.returncode and "dash" in r.stderr and state()["nodes"] == nodes, r)
+    r = rtree([prompt("auto")], "e", "No", work, "go")
+    check("and a node that exists", r.returncode and "already exists" in r.stderr and state()["nodes"] == nodes, r)
+    r = rtree([prompt("auto")], "d", "No", f"{work}/none", "go")
+    check("and a folder that doesn't", r.returncode and "no folder" in r.stderr and state()["nodes"] == nodes, r)
+
+
 def run(part):
     if part == "fold":
         fold()
         shutil.rmtree(ROOT)
         return print("fold: all passed")
+    if part == "start":
+        # The panes' shells find the stand-in for claude first.
+        os.makedirs(f"{ROOT}/zsh")
+        with open(f"{ROOT}/zsh/.zshrc", "w") as f:
+            f.write(f"PATH='{ROOT}/bin':$PATH\n")
+        ENV["ZDOTDIR"] = f"{ROOT}/zsh"
     server = start()
     try:
         if part == "tree":
             server = restart(server, main())
         elif part == "move":
             move()
+        elif part == "start":
+            start_agents()
         else:
             tree_map()
         print(f"{part}: all passed")
@@ -697,10 +779,10 @@ def run(part):
 
 
 if __name__ == "__main__":
-    named = [a for a in sys.argv[1:] if a in ("tree", "map", "move", "fold")]
+    named = [a for a in sys.argv[1:] if a in ("tree", "map", "move", "start", "fold")]
     if named:
         run(named[0])
     else:
         shutil.rmtree(ROOT)
-        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "move", "fold")]
+        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "move", "start", "fold")]
         sys.exit(max([p.wait() for p in parts]))

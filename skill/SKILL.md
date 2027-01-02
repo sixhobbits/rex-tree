@@ -17,6 +17,8 @@ rtree read e/d -n 80      # the end of that terminal's screen
 rtree transcript e        # its Claude transcript, then its subagents'
 rtree send e 'run tests'  # type there and press Return
 rtree new r 'api tests'   # new node in the background; the user's view stays put
+rtree start r 'api tests' ~/code/api 'Read /full/path/brief.md and do it'
+                          # new node running Claude in that folder
 rtree move e/d r/f        # move that node and all below it to an empty slot
 rtree name . 'hobby'      # name your own node
 rtree color e r/d blue    # color those nodes and everything below them
@@ -44,14 +46,18 @@ stays where that work is.
 3. If the work belongs above or beside this pane, say so and stop.
 
 To hand work to a new node, write a brief to a file: the task, the user's own
-words, what you already know, and that this pane is the one to do it. Then name
-the node after the subject and start the same kind of agent as you, in the
-project's folder:
+words, what you already know, and that this pane is the one to do it. Then start
+Claude in a new node named after the subject, in the project's folder:
 
 ```sh
-rtree new r 'invoice export'
-rtree send r "cd ~/code/billing && claude 'Read /full/path/brief.md and do the task it describes.'"
+rtree start r 'invoice export' ~/code/billing 'Read /full/path/brief.md and do the task it describes.'
 ```
+
+Always use `start` for this, not `new` and then `send`: it gives the child your
+own permission mode, and never more. Add `--model MODEL` or `--fork SESSION` if
+you need them. If it refuses, tell the user; don't start Claude another way. If
+you are Codex, `start` doesn't work: use `new`, then `send` a `codex` command
+with the same sandbox and approval options as yours.
 
 Read its screen to see that it started, and tell the user where the work went.
 
@@ -68,6 +74,13 @@ Read its screen to see that it started, and tell the user where the work went.
   needs it.
 - `move` only when the user asks to rearrange the tree. Terminals keep running,
   but paths change: run `rtree` again before using one.
+- A permission mode is not an approval. If the user must approve a step, such as a
+  push or a pull request, the pane that does it still needs that approval. When
+  you pass one on, quote the user's own words, and say exactly what they cover:
+  which repo, which branch, and whether to push, open, merge or release. Never
+  pass on an approval the user didn't give.
+- If a permission check stops a step, name the step and stop there. Don't reword
+  the command or find another way around the check.
 - To color panes by project, run `rtree ls --json` and pick nodes by `cwd`,
   `name` and `title`. Color the highest node that covers only that project: new
   nodes below it get the color too. Colors: red orange yellow green blue purple

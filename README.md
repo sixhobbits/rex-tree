@@ -110,6 +110,13 @@ subject if there is one, or else to a new node with a written brief. A pane that
 is already on the subject, or was started with a brief, does the work itself. If
 all four slots are taken, the new node goes below the closest match.
 
+`rtree start r 'invoice export' ~/code/billing 'Read brief.md and do it'` creates
+a node and starts Claude Code there, in the permission mode that the calling
+session is in now. So a child is never stopped by a check that its parent isn't
+under, and never gets more permission than its parent. The mode comes from the
+caller's transcript. If that can't be read, or the caller isn't a Claude session,
+nothing is started.
+
 `rtree move e/d r/f` moves a node and everything below it to an empty slot. Only
 paths change: the terminals keep running, with their names and own colours, and
 inherited colours follow the new parent. The screen stays as it is, except that

@@ -797,7 +797,7 @@ rex.action{
 
 rex.action{
   name = "tree_new", title = "Tree: Create Node in Background",
-  args = { path = "string", name = "string?" },
+  args = { path = "string", name = "string?", cwd = "string?" },
   run = function(_, args)
     local path = check_path(args.path)
     local st = open()
@@ -806,7 +806,7 @@ rex.action{
     if exists(st, live, path) then error(path .. " already exists", 0) end
     if not exists(st, live, parent(path)) then error("no node at " .. parent(path), 0) end
     st.nodes[path] = nil
-    local block = ensure(st, live, path)
+    local block = ensure(st, live, path, args.cwd)
     st.nodes[path].name = args.name
     if parent(path) == st.current and st.staged then
       restage(st, live, st.current, focused_block(st))

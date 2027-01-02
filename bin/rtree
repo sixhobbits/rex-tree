@@ -7,6 +7,10 @@
   rtree send e/d TEXT     type TEXT there and press Return
   rtree transcript e/d    path of the Claude transcript there, and its subagents'
   rtree new e/d [NAME]    create a node in the background, without moving the user
+  rtree start e/d NAME DIR PROMPT
+                          create a node and start Claude there, in the folder
+                          DIR and in your own session's permission mode
+                          (--model MODEL; --fork SESSION to fork a session)
   rtree move e/d r/f      move a node and everything below it to an empty slot;
                           its terminals keep running
   rtree name . NAME       name a node (. is your own)
@@ -22,10 +26,12 @@ import json
 import os
 import re
 import select
+import shlex
 import signal
 import subprocess
 import sys
 import termios
+import time
 import tty
 
 STATE = os.path.join(
@@ -185,6 +191,69 @@ def cmd_new(tree, args):
     print(f"created {args.path}")
 
 
+def own_mode():
+    """The permission mode of the Claude session that runs this command.
+
+    Claude records the mode in its transcript with each prompt, and when it
+    changes. Records from before this process started don't count: a resumed
+    session can be in another mode than the one it ended in.
+    """
+    pid, session = os.environ.get("CLAUDE_PID", ""), os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    # The variables can be left over from another session. Only trust them if
+    # that Claude process is really above this one.
+    above, parents = os.getppid(), []
+    while above > 1:
+        parents.append(str(above))
+        r = subprocess.run(["ps", "-o", "ppid=", "-p", str(above)], capture_output=True, text=True)
+        above = int(r.stdout.strip() or 0)
+    if not session or pid not in parents:
+        die("start only works from a Claude session, because it copies that session's permission mode")
+    r = subprocess.run(["ps", "-o", "lstart=", "-p", pid], capture_output=True, text=True,
+                       env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+    began = time.strftime("%Y-%m-%dT%H:%M:%S", time.strptime(r.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
+    mode = None
+    for path in glob.glob(os.path.expanduser(f"~/.claude/projects/*/{glob.escape(session)}.jsonl")):
+        with open(path, errors="replace") as f:
+            for line in f:
+                if '"permissionMode"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "user" and record.get("timestamp", "") >= began or \
+                        record.get("type") == "permission-mode" and mode:
+                    mode = record.get("permissionMode") or mode
+    if not mode:
+        die("can't tell your session's permission mode, so nothing was started")
+    return "manual" if mode == "default" else mode
+
+
+def cmd_start(tree, args):
+    full, folder = tree.resolve(args.path), os.path.abspath(os.path.expanduser(args.dir))
+    if not os.path.isdir(folder):
+        die(f"no folder {args.dir}")
+    if args.prompt.startswith("-"):
+        die("the prompt can't start with a dash: claude would take it for an option")
+    mode = own_mode()
+    command = ["claude", f"--permission-mode={mode}", f"--name={args.name}"]
+    if args.model:
+        command.append(f"--model={args.model}")
+    if args.fork:
+        command += [f"--resume={args.fork}", "--fork-session"]
+    session = tree.state["session_id"]
+    made = json.loads(rex("do", "-s", session, "tree_new", "--json", "--args",
+                          json.dumps({"path": full, "name": args.name, "cwd": folder})))
+    # Text typed before the shell is ready can be cut short.
+    for _ in range(50):
+        if rex("capture", "-b", made["block_id"], "--trim").strip():
+            break
+        time.sleep(0.1)
+    rex("send", "-b", made["block_id"], "--", shlex.join([*command, args.prompt]))
+    rex("send-key", "-b", made["block_id"], "enter")
+    print(f"started Claude at {args.path}, in permission mode {mode}")
+
+
 def cmd_move(tree, args):
     source, target = tree.resolve(args.source), tree.resolve(args.target)
     if source == tree.me:
@@ -325,6 +394,13 @@ def main():
     new = sub.add_parser("new")
     new.add_argument("path")
     new.add_argument("name", nargs="?")
+    start = sub.add_parser("start")
+    start.add_argument("path")
+    start.add_argument("name")
+    start.add_argument("dir")
+    start.add_argument("prompt")
+    start.add_argument("--model")
+    start.add_argument("--fork", metavar="SESSION")
     move = sub.add_parser("move")
     move.add_argument("source", metavar="from")
     move.add_argument("target", metavar="to")
