@@ -104,9 +104,10 @@ the nodes below its own.
 ![The rtree command in the Tidewell docs node: listing its children, reading one, and creating another](screenshots/agent.png)
 
 With the skill installed, an agent first decides which pane a new task belongs
-in, and says so. A pane named for an area, or with several subjects below it,
-keeps quick questions and hands project work down: to a child on the same
-subject if there is one, or else to a new node with a written brief. A pane that
+in, and says so. The top pane, one named for an area, or one with several subjects
+below it does only tree jobs, quick answers, briefs and reports. It hands all other
+work down, however small: to a child on the same subject if there is one, or else
+to a new node with a written brief. A pane that
 is already on the subject, or was started with a brief, does the work itself. If
 all four slots are taken, the new node goes below the closest match.
 
@@ -141,6 +142,21 @@ action what to show, and closes itself or jumps with `tree_map` and `tree_go`.
 `bin/rtree` is the agents' side. It finds its own node from `REX_BLOCK` and only
 shows what is below. That scope is a convention, not a sandbox: an agent that
 runs `rex` directly can still reach every terminal.
+
+## Why Lua
+
+That is Rex's choice. Its config is one Lua file, `init.lua`, and its docs describe
+no other config format or plugin language. A key with its own behaviour
+(`rex.bind`) and a command palette action (`rex.action`) have to be written in Lua.
+Programs in any language can drive Rex through the `rex` command or the server API,
+but the API has no method to add a key or an action, other than by loading Lua.
+
+So `rex-tree.lua` has the keys, the actions and the tree logic they run, which
+saves starting another program at each key press. `bin/rtree` and the map are
+ordinary programs, in Python.
+
+Lua is old, and Rex runs version 5.1, from 2006. It is still a common choice for
+scripting inside an application: Neovim and WezTerm are configured in it too.
 
 ## Memory use
 

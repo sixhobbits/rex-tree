@@ -31,19 +31,26 @@ Decide this for each new task, before working on it. Run `rtree`, then say in
 one line which pane you chose and why. A follow-up to work already under way
 stays where that work is.
 
-1. Do it here if you were started with a brief for it, if this pane is already
-   on that subject, or if it is a quick question, a lookup, or a job on the tree
-   itself. So does a pane with no subject yet and nothing below it. A pane given
-   a brief never passes the whole task down again.
-2. Otherwise, if this is a high-level pane (named for an area, or with several
-   subjects below it), hand the work down. This pane keeps the briefing and
-   the reporting.
+1. If you were started with a brief for this task, do it here. Never pass the
+   whole task down again.
+2. A high-level pane (the top one, one named for an area, or one with several
+   subjects below it) doesn't do the work itself. It does only these:
+   - tree jobs: list, read, name, color, move and message panes
+   - quick answers, from what you know or what the panes below already report
+   - briefs, and reporting back to the user
+
+   Hand down everything else, however small, and also when it is about rex-tree
+   itself: anything that edits files, commits, deploys, needs a script or needs
+   investigating. Read only enough to choose the pane and write the brief. The
+   child does the investigating.
    - If a pane below is on the same subject, use it. Read its screen first. If
      it is busy, or asking the user something, use a free slot below it.
    - If none is, create one in a free slot of yours.
    - If your four slots are taken, create it in a free slot below the closest
      match.
-3. If the work belongs above or beside this pane, say so and stop.
+3. Any other pane does it here if it is on that subject, or has no subject yet
+   and nothing below it.
+4. If the work belongs above or beside this pane, say so and stop.
 
 To hand work to a new node, write a brief to a file: the task, the user's own
 words, what you already know, and that this pane is the one to do it. Then start
@@ -53,11 +60,12 @@ Claude in a new node named after the subject, in the project's folder:
 rtree start r 'invoice export' ~/code/billing 'Read /full/path/brief.md and do the task it describes.'
 ```
 
-Always use `start` for this, not `new` and then `send`: it gives the child your
-own permission mode, and never more. Add `--model MODEL` or `--fork SESSION` if
-you need them. If it refuses, tell the user; don't start Claude another way. If
-you are Codex, `start` doesn't work: use `new`, then `send` a `codex` command
-with the same sandbox and approval options as yours.
+Always use `start` for this, never `new` and then `send 'cd … && claude …'`: that
+loses your permission mode, and the child gets stopped by checks you aren't
+under. `start` gives it your own mode, and never more. Add `--model MODEL` or
+`--fork SESSION` if you need them. If it refuses, tell the user; don't start
+Claude another way. If you are Codex, `start` doesn't work: use `new`, then
+`send` a `codex` command with the same sandbox and approval options as yours.
 
 Read its screen to see that it started, and tell the user where the work went.
 
@@ -81,6 +89,9 @@ Read its screen to see that it started, and tell the user where the work went.
   pass on an approval the user didn't give.
 - If a permission check stops a step, name the step and stop there. Don't reword
   the command or find another way around the check.
+- If a child is blocked, don't do its step yourself. Answer it if you can. If a
+  permission check stopped it, tell the user which pane and which step. They can
+  allow it there, or have you replace that pane with `start --fork SESSION`.
 - To color panes by project, run `rtree ls --json` and pick nodes by `cwd`,
   `name` and `title`. Color the highest node that covers only that project: new
   nodes below it get the color too. Colors: red orange yellow green blue purple
