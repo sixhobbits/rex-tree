@@ -2,7 +2,8 @@
 """The map of the whole tree, in a floating pane. Opened by rex-tree.lua.
 
 Letters move the cursor through the tree without moving any terminals: S goes
-up, E R D F go down. Return jumps to the node under the cursor. / searches.
+up, E R D F go down. Return jumps to the node under the cursor. / searches, and
+C starts a clean-up.
 
 Unnamed shells in the home directory, with nothing else below them, are folded
 into one row. They unfold when the cursor goes inside.
@@ -19,19 +20,12 @@ import subprocess
 import sys
 import termios
 import time
+import textwrap
 import tty
-import unicodedata
 
-SLOTS = "erdf"
-STATE = os.path.join(
-    os.environ.get("REX_TREE_STATE_DIR") or os.path.expanduser("~/.local/state/rex-tree"),
-    "tree.json",
-)
+from rtree_common import BOLD, DIM, RESET, REVERSE, SLOTS, STATE, STATE_COLORS, clean, fit, pad, report, width
+
 REFRESH = 3  # seconds between updates of names and states
-RESET, BOLD, DIM, REVERSE = "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[7m"
-# How each state a program reports is colored. Others are dim.
-STATE_COLORS = {"working": "\x1b[34m", "running": "\x1b[34m", "waiting": "\x1b[33m",
-                "blocked": "\x1b[33m", "needs_input": "\x1b[33m", "done": "\x1b[32m", "error": "\x1b[31m"}
 ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left"}
 
 
@@ -54,37 +48,6 @@ def slot_of(path):
     return "" if path == "/" else path[-1].upper()
 
 
-# Text --------------------------------------------------------------------
-
-def width(text):
-    return sum(0 if unicodedata.combining(c) or c in "\u200d\ufe0f"
-               else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
-
-
-def fit(text, columns):
-    """Text cut to at most this many columns, with an ellipsis if cut."""
-    if width(text) <= columns:
-        return text
-    out, used = "", 0
-    for c in text:
-        used += width(c)
-        if used > columns - 1:
-            break
-        out += c
-    return out + "…" if columns > 0 else ""
-
-
-def pad(text, columns):
-    text = fit(text, columns)
-    return text + " " * (columns - width(text))
-
-
-def clean(text):
-    """One line, without the spinner that programs put before their title."""
-    text = "".join(c if c.isprintable() else " " for c in text or "")
-    return re.sub(r"^[\s✳✻✽✶✢·*\u2800-\u28ff]+", "", text).strip()
-
-
 # Tree --------------------------------------------------------------------
 
 class Tree:
@@ -94,12 +57,15 @@ class Tree:
         self.refresh()
 
     def refresh(self):
+        was_cleaning = getattr(self, "cleaning", False)
         r = subprocess.run(["rex", "do", "-s", self.session, "tree_info", "--json"],
                            capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(r.stderr.strip() or "tree_info failed")
         info = json.loads(r.stdout)
         self.at = info["at"]
+        self.cleaning = info.get("cleaning", False)
+        self.cleaned = was_cleaning and not self.cleaning
         self.nodes = {n["path"]: n for n in info["nodes"]}
         home = os.path.expanduser("~")
         for n in self.nodes.values():
@@ -107,7 +73,7 @@ class Tree:
             cwd = n.get("cwd") or ""
             cwd = "~" + cwd[len(home):] if (cwd + "/").startswith(home + "/") else cwd
             title = clean(n.get("title")) if n.get("program") else ""
-            n["summary"] = title if title and title != n["name"] else cwd if cwd != n["name"] else ""
+            n["summary"] = n.get("about") or (title if title and title != n["name"] else cwd if cwd != n["name"] else "")
             n["spare"] = not (n["named"] or n.get("program") or n.get("state")) and cwd in ("", "~")
         for path in sorted(self.nodes, key=len, reverse=True):
             below = self.below(path)
@@ -227,6 +193,9 @@ class Map:
         self.only_search = searching
         self.query = "" if searching else None
         self.picked = 0
+        self.cleanup = False  # choosing what to clean up
+        self.report = None  # the last clean-up's report, while it is shown
+        self.scroll = 0
 
     # Drawing
 
@@ -264,6 +233,8 @@ class Map:
 
     def draw(self, size):
         columns, height = max(20, size.columns - 2), max(1, size.lines - 4)
+        if self.report is not None:
+            return self.draw_report(columns, height)
         self.height, shut = height, set()
         if self.query is None:
             shut = self.tree.folds(self.cursor, height)
@@ -271,7 +242,10 @@ class Map:
             index = next(i for i, r in enumerate(rows) if r[0] == self.cursor)
             head = self.tree.crumb(self.cursor)
             foot = self.message or (f"{self.trail}   " if self.trail else "") + \
-                "S up   E R D F down   ↑↓ move   ⌫ back   ⏎ jump   / search   esc close"
+                "S up   E R D F down   ↑↓ move   ⌫ back   ⏎ jump   / search   C clean up   esc close"
+            if self.cleanup:
+                foot = f"Clean up:   T {fit(self.tree.nodes[self.cursor]['name'], 24)} and below   " + \
+                    "A whole tree   L last report   esc back"
         else:
             found = self.tree.search(self.query)
             self.found = found
@@ -298,6 +272,17 @@ class Map:
         sys.stdout.write("\r\n".join(out) + "\x1b[J")
         sys.stdout.flush()
 
+    def draw_report(self, columns, height):
+        lines = [part for line in self.report.splitlines()
+                 for part in textwrap.wrap(clean(line), columns, subsequent_indent="  ") or [""]]
+        self.scroll = max(0, min(self.scroll, len(lines) - height))
+        shown = lines[self.scroll:self.scroll + height]
+        out = [f"\x1b[?25l\x1b[H {BOLD}Last clean-up{RESET}\x1b[K", "\x1b[K"]
+        out += [f" {line}\x1b[K" for line in shown + [""] * (height - len(shown))]
+        out += ["\x1b[K", f" {DIM}{fit('↑↓ scroll   esc back', columns)}{RESET}\x1b[K"]
+        sys.stdout.write("\r\n".join(out) + "\x1b[J")
+        sys.stdout.flush()
+
     def first(self, path):
         """The slot of a node's first child, if it has one."""
         below = self.tree.below(path)
@@ -317,7 +302,30 @@ class Map:
 
     def key(self, key):
         self.message = ""
-        (self.map_key if self.query is None else self.search_key)(key)
+        if self.report is not None:
+            self.report_key(key)
+        elif self.cleanup:
+            self.cleanup_key(key)
+        else:
+            (self.map_key if self.query is None else self.search_key)(key)
+
+    def report_key(self, key):
+        if key in ("up", "down"):
+            self.scroll += -1 if key == "up" else 1
+        elif key in ("esc", "\x03", "\r", "q", "\x7f"):
+            self.report = None
+
+    def cleanup_key(self, key):
+        self.cleanup = False
+        low = key.lower()
+        if low in ("t", "a"):
+            if self.act("tree_cleanup", path=self.cursor if low == "t" else "/"):
+                self.tree.cleaning = True
+                self.message = "Cleaning up in the background. C, then L, shows the report when it is done"
+        elif low == "l":
+            self.report, self.scroll = report(), 0
+            if self.report is None:
+                self.message = "There is no report yet"
 
     def map_key(self, key):
         low = key.lower()
@@ -327,6 +335,8 @@ class Map:
             self.act("tree_go", path=self.cursor)
         elif key == "/":
             self.query, self.picked, self.top = "", 0, 0
+        elif low == "c":
+            self.cleanup = True
         elif low == "s" or key == "left":
             if self.cursor == "/":
                 self.message = "This is the top of the tree"
@@ -371,13 +381,14 @@ class Map:
             self.query, self.picked = self.query + key, 0
 
     def act(self, action, **args):
-        """Run an action that closes this pane. The command must outlive it."""
+        """Run an action, and say if it worked. It can close this pane, which the command must outlive."""
         p = subprocess.Popen(["rex", "do", "-s", self.tree.session, action, "--args", json.dumps(args)],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                              text=True, start_new_session=True)
         _, err = p.communicate()
         if p.returncode:
             self.message = err.strip() or f"{action} failed"
+        return p.returncode == 0
 
 
 def keys(data):
@@ -427,6 +438,8 @@ def main():
                 view.draw(size)
             elif time.monotonic() - updated > REFRESH:
                 view.tree.refresh()
+                if view.tree.cleaned:
+                    view.message = "The clean-up is done. C, then L, shows its report"
                 while view.cursor not in view.tree.nodes:
                     view.cursor = parent(view.cursor)
                 view.history = [h for h in view.history if h[0] in view.tree.nodes]

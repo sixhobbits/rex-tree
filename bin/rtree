@@ -12,8 +12,19 @@
                           DIR and in your own session's permission mode
                           (--model MODEL; --fork SESSION to fork a session)
   rtree move e/d r/f      move a node and everything below it to an empty slot;
-                          its terminals keep running
+                          its terminals keep running. An only child can also
+                          take the place of an unused parent: rtree move e/d e
+                          (--idle refuses if that changes the path of a working
+                          agent, or paths that one above may be using)
+  rtree move --alone e e/d
+                          move only that terminal into a slot of its own; a new
+                          one takes its place, and keeps the name and color
   rtree name . NAME       name a node (. is your own)
+  rtree about e TEXT      describe in one line what a node and those below it are
+                          for; shown above the parent and in the map
+  rtree check             what is untidy at and below your node
+  rtree tidy              close the unused terminals below your node: a blank
+                          shell with no name or color (--named: with one too)
   rtree color e r/d blue  color nodes and everything below them; a name,
                           #RRGGBB, or "off" to inherit from above again
 
@@ -33,11 +44,11 @@ import sys
 import termios
 import time
 import tty
+from datetime import datetime, timedelta
 
-STATE = os.path.join(
-    os.environ.get("REX_TREE_STATE_DIR") or os.path.expanduser("~/.local/state/rex-tree"),
-    "tree.json",
-)
+import rtree_common
+from rtree_common import BOLD, DIM, REPORT, RESET, SLOTS, STATE, STATE_COLORS, clean, fit, pad
+
 CLAUDE = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 # The user's own rules for agents, beside Rex's init.lua. Optional.
 RULES = os.path.join(
@@ -45,7 +56,8 @@ RULES = os.path.join(
     or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rex"),
     "rex-tree.md",
 )
-SLOTS = "erdf"
+# Set for the agent that a clean-up starts: the terminal of the node it cleans up.
+CLEANING = os.environ.get("REX_TREE_CLEANING")
 NOT_A_NODE = 3  # exit status, to tell this apart from a failure
 COLORS = {
     "red": "#e03c3c", "orange": "#f09628", "yellow": "#ebc832", "green": "#46be5a",
@@ -59,7 +71,10 @@ def die(message):
     sys.exit(f"rtree: {message}")
 
 
-BANNER_ROWS = 5
+WAITING = ("waiting", "blocked", "needs_input")
+BANNER_ROWS = 5  # with only the name
+BANNER_REFRESH = 5  # seconds between updates of what is below
+CLEANUP_LIMIT = 30 * 60  # seconds
 # A 5x7 pixel font for ASCII 32 to 126. Each byte is a column, top bit last.
 # From Adafruit GFX, Copyright (c) 2012 Adafruit Industries: see LICENSE-font.
 FONT = """
@@ -103,7 +118,7 @@ class Tree:
         except FileNotFoundError:
             not_a_node()
         self.nodes = self.state["nodes"]
-        me = os.environ.get("REX_BLOCK", "")
+        me = CLEANING or os.environ.get("REX_BLOCK", "")
         self.me = next((p for p, n in self.nodes.items() if me and n["block"] == me), None)
         if self.me is None:
             not_a_node()
@@ -129,43 +144,52 @@ class Tree:
         order = lambda p: [SLOTS.index(s) for s in p.split("/") if s]
         return sorted((p for p in self.nodes if p == self.me or p.startswith(prefix)), key=order)
 
-    def describe(self, full):
-        node = self.nodes[full]
-        rel = full[len(self.me.rstrip("/")):].strip("/") or "."
-        info = {"path": rel, "name": node.get("name"), "color": node.get("color"),
-                "alive": node["block"] in self.live}
-        if info["alive"]:
-            info["cwd"] = (block_call(node["block"], "process").get("foreground") or {}).get("cwd")
-            info["title"] = block_call(node["block"], "title").get("title")
-            info["status"] = [
-                {k: r.get(k) for k in ("app", "state", "msg") if r.get(k)}
-                for r in block_call(node["block"], "program_status").get("records") or []
-            ]
-            info["transcript"] = transcript(node["block"])
-        return info
+    def relative(self, full):
+        return full[len(self.me.rstrip("/")):].strip("/") or "."
+
+    def do(self, action, **args):
+        out = rex("do", "-s", self.state["session_id"], action, "--json", "--args", json.dumps(args))
+        return json.loads(out) if out.strip() else {}
 
 
-def transcript(block):
-    """The Claude transcript of the session running in a block, if any."""
-    for record in block_call(block, "program_resume_records").get("records") or []:
+def session_of(records):
+    """The Claude session in a terminal's resume records, if any."""
+    for record in records or []:
         command = record.get("command") or record.get("reported_command") or []
         if "--resume" in command[:-1]:
-            session = command[command.index("--resume") + 1]
-            found = glob.glob(f"{glob.escape(CLAUDE)}/projects/*/{glob.escape(session)}.jsonl")
-            if found:
-                return found[0]
+            return command[command.index("--resume") + 1]
     return None
 
 
+def transcript(session):
+    """The transcript of a Claude session, if there is one."""
+    found = session and glob.glob(f"{glob.escape(CLAUDE)}/projects/*/{glob.escape(session)}.jsonl")
+    return found[0] if found else None
+
+
 def cmd_ls(tree, args):
-    infos = [tree.describe(p) for p in tree.below()]
+    # One call for all nodes: a call for each is slow, and its terminal can close meanwhile.
+    nodes = {n["path"]: n for n in tree.do("tree_info", under=tree.me, agents=args.json)["nodes"]}
+    infos = []
+    for full in tree.below():
+        if full not in nodes:
+            continue  # closed, with nothing below it
+        n = nodes[full]
+        info = {"path": tree.relative(full), "name": n["name"] if n["named"] else None, "about": n.get("about"),
+                "color": n.get("color"), "alive": n["alive"]}
+        if n["alive"]:
+            info.update(cwd=n.get("cwd"), title=n.get("title"), status=[
+                {k: r.get(k) for k in ("app", "state", "msg") if r.get(k)} for r in n.get("status") or []])
+            if args.json:
+                info["transcript"] = transcript(session_of(n.get("resume")))
+        infos.append(info)
     if args.json:
         print(json.dumps(infos, indent=2))
         return
     for i in infos:
         depth = 0 if i["path"] == "." else i["path"].count("/") + 1
         state = ", ".join(" ".join(s.values()) for s in i.get("status") or [])
-        parts = [i["name"], i.get("title") if i["alive"] else "(no terminal)", i.get("cwd"), state and f"[{state}]"]
+        parts = [i["name"], i["about"], i.get("title") if i["alive"] else "(no terminal)", i.get("cwd"), state and f"[{state}]"]
         print("  " * depth + i["path"] + "  " + " · ".join(p for p in parts if p))
     if os.path.isfile(RULES):
         print(f"\nThe user's own rules for agents in this tree: {RULES}")
@@ -185,7 +209,8 @@ def cmd_send(tree, args):
 
 
 def cmd_transcript(tree, args):
-    path = transcript(tree.block(args.path))
+    records = block_call(tree.block(args.path), "program_resume_records").get("records")
+    path = transcript(session_of(records))
     if not path:
         die(f"no Claude session is running at {args.path}")
     print(path)
@@ -196,7 +221,7 @@ def cmd_transcript(tree, args):
 def cmd_new(tree, args):
     full = tree.resolve(args.path)
     payload = {"path": full, **({"name": args.name} if args.name else {})}
-    rex("do", "-s", tree.state["session_id"], "tree_new", "--args", json.dumps(payload))
+    tree.do("tree_new", **payload)
     print(f"created {args.path}")
 
 
@@ -250,29 +275,76 @@ def cmd_start(tree, args):
         command.append(f"--model={args.model}")
     if args.fork:
         command += [f"--resume={args.fork}", "--fork-session"]
-    session = tree.state["session_id"]
-    made = json.loads(rex("do", "-s", session, "tree_new", "--json", "--args",
-                          json.dumps({"path": full, "name": args.name, "cwd": folder})))
+    made = tree.do("tree_new", path=full, name=args.name, cwd=folder, reuse=True)
     # Text typed before the shell is ready can be cut short.
     for _ in range(50):
         if rex("capture", "-b", made["block_id"], "--trim").strip():
             break
         time.sleep(0.1)
-    rex("send", "-b", made["block_id"], "--", shlex.join([*command, args.prompt]))
+    line = shlex.join([*command, args.prompt])
+    if made.get("reused"):
+        line = f"cd {shlex.quote(folder)} && {line}"
+    rex("send", "-b", made["block_id"], "--", line)
     rex("send-key", "-b", made["block_id"], "enter")
     print(f"started Claude at {args.path}, in permission mode {mode}")
 
 
 def cmd_move(tree, args):
     source, target = tree.resolve(args.source), tree.resolve(args.target)
-    if source == tree.me:
+    if source == tree.me and not args.alone:
         die("that is your own node")
-    rex("do", "-s", tree.state["session_id"], "tree_move", "--args", json.dumps({"from": source, "to": target}))
+    # An agent that asks is working itself, which doesn't count.
+    tree.do("tree_move", **{"from": source, "to": target, "alone": args.alone,
+                            "idle": args.idle or bool(CLEANING), **({} if CLEANING else {"by": tree.me})})
     print(f"moved {args.source} to {args.target}")
 
 
 def cmd_name(tree, args):
-    rex("do", "-s", tree.state["session_id"], "tree_name", "--args", json.dumps({"path": tree.resolve(args.path), "name": args.name}))
+    tree.do("tree_name", path=tree.resolve(args.path), name=args.name)
+
+
+def cmd_about(tree, args):
+    tree.do("tree_about", path=tree.resolve(args.path), text=" ".join(args.text.split()))
+
+
+def cmd_tidy(tree, args):
+    if CLEANING and args.named:
+        die("closing named terminals is for the user to decide")
+    closed = tree.do("tree_tidy", path=tree.me, confirmed=True, named=args.named)["closed"]
+    print("closed " + ", ".join(sorted(map(tree.relative, closed))) if closed else "nothing to close")
+
+
+def cmd_check(tree, args):
+    nodes = {n["path"]: n for n in tree.do("tree_info", under=tree.me, unused=True)["nodes"]}
+    below = {p: [c for c in (p.rstrip("/") + "/" + s for s in SLOTS) if c in nodes] for p in nodes}
+    parents = sorted(p for p in nodes if below[p])
+    # Deepest first. Unused nodes with nothing used below them can close.
+    close, lift = set(), []
+    for p in sorted(nodes, key=lambda p: -p.count("/")):
+        kept = [c for c in below[p] if c not in close]
+        if nodes[p]["unused"] and p != tree.me:
+            if not kept:
+                close.add(p)
+            elif len(kept) == 1:
+                lift.append((kept[0], p))
+    idle = [p for p in parents if p not in close and p not in {b for _, b in lift}]
+    named = [p for p in sorted(nodes) if nodes[p]["blank"] and not nodes[p]["unused"] and not below[p] and p != tree.me]
+    show = lambda p: f"{tree.relative(p)} ({clean(nodes[p]['name'])})"
+    found = [
+        ("Unused, which rtree tidy closes", [tree.relative(p) for p in sorted(close)]),
+        ("Unused parents of one child, which can take their place. After rtree tidy, in this order",
+         [f"rtree move --idle {tree.relative(c)} {tree.relative(p)}" for c, p in lift]),
+        ("Named, but nothing was typed there. If the user agrees, rtree tidy --named closes them", [show(p) for p in named]),
+        ("Parents with only a shell, so no agent", [show(p) for p in idle if not nodes[p].get("program")]),
+        ("Parents with no name", [show(p) for p in idle if not nodes[p]["named"]]),
+        ("Parents with no description (rtree about)", [show(p) for p in idle if not nodes[p].get("about")]),
+        ("Waiting for the user", [show(p) for p in sorted(nodes) if nodes[p].get("state") in WAITING]),
+    ]
+    for what, items in found:
+        if items:
+            print(f"{what}:\n  " + "\n  ".join(items))
+    if not any(items for _, items in found):
+        print("nothing untidy")
 
 
 def cmd_color(tree, args):
@@ -284,7 +356,7 @@ def cmd_color(tree, args):
         if path not in tree.nodes:
             die(f"no node at {path}")
     for path in paths:
-        rex("do", "-s", tree.state["session_id"], "tree_color", "--args", json.dumps({"path": path, "color": color}))
+        tree.do("tree_color", path=path, color=color)
 
 
 def cmd_slot(args):
@@ -315,32 +387,110 @@ def banner_ink(color):
     return "\x1b[38;2;%d;%d;%dm" % tuple(int(int(color[i:i + 2], 16) * scale) for i in (1, 3, 5))
 
 
-def draw_banner(state, width):
-    nodes, group = state["nodes"], state["group"]
-    name = nodes.get(group, {}).get("name") or ("Command" if group == "/" else None)
+def children(state):
+    """The slots below the group on screen that have a node."""
+    top = state["group"].rstrip("/")
+    return [s for s in SLOTS if f"{top}/{s}" in state["nodes"]]
+
+
+def banner_rows(state):
+    """The height for the name, the description and a line for each child."""
+    lines = bool(state["nodes"].get(state["group"], {}).get("about")) + len(children(state))
+    return BANNER_ROWS + (lines + 1 if lines else 0)
+
+
+def summarise(state):
+    """What is known of each child: its name, what it is about, and the states at and below it."""
+    r = subprocess.run(["rex", "do", "-s", state["session_id"], "tree_info", "--json", "--args",
+                        json.dumps({"under": state["group"]})], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    nodes = {n["path"]: n for n in json.loads(r.stdout)["nodes"]}
+    found = []
+    for s in children(state):
+        top = state["group"].rstrip("/") + "/" + s
+        n = nodes.get(top)
+        if not n:
+            continue
+        below = [m.get("state") for p, m in nodes.items() if p.startswith(top + "/")]
+        name, title = clean(n["name"]), clean(n.get("title")) if n.get("program") else ""
+        counts = [(f"{below.count(x)} {x}", x) for x in STATE_COLORS if x != "done" and x in below]
+        found.append((s.upper(), name, n.get("about") or (title if title != name else ""),
+                      [(n["state"], n["state"])] if n.get("state") else [],
+                      ([(f"{len(below)} below", "")] if below else []) + counts))
+    return found
+
+
+def summary_lines(found, width):
+    """A row for each child, with its states at the right."""
+    names = min(24, max([len(name) for _, name, *_ in found], default=0))
+    lines = []
+    for slot, name, about, own, below in found:
+        states = own + below
+        tail = ", ".join(text for text, _ in states)
+        inked = ", ".join(f"{STATE_COLORS.get(x, DIM)}{text}{RESET}" for text, x in states)
+        room = width - 2 - 2 - names - 2 - len(tail) - 2
+        if room < 0:
+            lines.append(f"{DIM}{slot}{RESET} {BOLD}{fit(name, max(1, width - 6 - len(tail)))}{RESET}  {inked}")
+        else:
+            lines.append(f"{DIM}{slot}{RESET} {BOLD}{pad(name, names)}{RESET}  {DIM}{pad(about, room)}{RESET}  {inked}")
+    return lines
+
+
+def draw_banner(state, size, found):
+    nodes, group, width = state["nodes"], state["group"], size.columns
+    node = nodes.get(group, {})
+    name = node.get("name") or ("Command" if group == "/" else None)
     text = name or group[-1].upper()
     color, path = None, group
     while not color and path:
         color = nodes.get(path, {}).get("color")
         path = "" if path == "/" else path.rpartition("/")[0] or "/"
     plain = "".join(c for c in text if " " <= c <= "~").strip()
-    lines = big(plain, width) or ["", "\x1b[1m" + text[: max(1, width - 2)]]
+    lines = big(plain, width) or ["", "\x1b[1m" + text[: max(1, width - 2)], "", ""]
     if not name:
         lines[2] += "\x1b[0;2m   no name yet"
     ink = banner_ink(color)
+    lines = [ink + line for line in lines] + [""]
+    if node.get("about"):
+        lines.append(fit(node["about"], width - 2))
+    lines += summary_lines(found or [], width)
     sys.stdout.write("\x1b[?25l\x1b[?7l\x1b[0m\x1b[2J\x1b[H"
-                     + "\r\n".join(f" {ink}{line}\x1b[0m" for line in lines))
+                     + "\r\n".join(f" {line}\x1b[0m" for line in lines[:size.lines]))
     sys.stdout.flush()
 
 
+def due(schedule, before, now):
+    """Whether one of the times in a schedule such as "mon 07:30, 18:00" is after before, up to now."""
+    for entry in schedule.lower().split(","):
+        day, hour, minute = re.fullmatch(r"([a-z]*)\s*(\d+):(\d+)", entry.strip()).groups()
+        for back in range(8):
+            at = (now - timedelta(days=back)).replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+            if before < at <= now and day in ("", at.strftime("%a").lower()):
+                return True
+    return False
+
+
 def cmd_banner():
-    """The group's name in big letters, above its parent. Run by rex-tree.lua."""
+    """The group's name in big letters, and its children, above the parent. Run by rex-tree.lua.
+
+    It is also the clock for clean-ups, because Rex has timers only in scripts
+    that keep running, and this is the one program that always does.
+    """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTSTP, signal.SIG_IGN)
     tty.setcbreak(0)
     drawn, tried = None, None
+    found, about, asked = None, None, 0  # the children, the group they are of, and when
+    before = datetime.now()
+    changed = lambda: [os.path.getmtime(f) if os.path.exists(f) else 0
+                       for f in (os.path.realpath(__file__), rtree_common.__file__)]
+    version = changed()
     while True:
         select.select([0], [], [], 0.2)
+        if changed() != version:
+            time.sleep(1)  # the update may still be going on
+            os.execv(sys.executable, [sys.executable, *sys.argv])
         termios.tcflush(0, termios.TCIFLUSH)
         size = os.get_terminal_size(0)
         try:
@@ -350,19 +500,28 @@ def cmd_banner():
             continue
         if state.get("banner") != os.environ.get("REX_BLOCK"):
             continue
-        key = (state["group"], state["nodes"], size)
-        if key != drawn:
-            draw_banner(state, size.columns)
-            drawn = key
+        now = datetime.now()
+        if state.get("cleanup") and due(state["cleanup"], before, now):
+            subprocess.run(["rex", "do", "-s", state["session_id"], "tree_cleanup", "--args", '{"scheduled": true}'],
+                           capture_output=True)
+        before = now
         on_stage = state["current"] == state["group"]
-        attempt = (state["current"], state.get("staged"), size)
-        if on_stage and size.lines != BANNER_ROWS and attempt != tried:
-            hold_height(state, size.lines)
+        group = (state["group"], state["nodes"])
+        if on_stage and (group != about or time.monotonic() - asked > BANNER_REFRESH):
+            found, about, asked = summarise(state), group, time.monotonic()
+        key = (group, size, found)
+        if key != drawn:
+            draw_banner(state, size, found)
+            drawn = key
+        rows = banner_rows(state)
+        attempt = (state["current"], state.get("staged"), size, rows)
+        if on_stage and size.lines != rows and attempt != tried:
+            hold_height(state, size.lines, rows)
             tried = attempt
 
 
-def hold_height(state, rows):
-    """Autobalance and window resizes change the height. Put it back."""
+def hold_height(state, rows, wanted):
+    """Autobalance, window resizes and other groups change the height. Put it right."""
     session, me = state["session_id"], state["banner"]
     parent = state["nodes"][state["current"]]["block"]
     run = lambda *a: subprocess.run(["rex", *a], capture_output=True, text=True).stdout
@@ -371,6 +530,7 @@ def hold_height(state, rows):
         below = json.loads(run("block", "call", "-b", parent, "size"))["rows"]
     except (ValueError, KeyError):
         return  # moved off the stage meanwhile
+    wanted = max(BANNER_ROWS, min(wanted, (rows + below) // 3))  # leave most of a small window to the terminal
 
     def find(n):
         s = n.get("split")
@@ -380,10 +540,53 @@ def hold_height(state, rows):
             return s["ratio"]
         return find(s["before"]) or find(s["after"])
     ratio = next(filter(None, (find(l["layout"]) for w in view["windows"] for l in w["layers"])), None)
-    if ratio:
+    if ratio and rows != wanted:
         # Pane headers take up about two rows each.
-        ratio += (BANNER_ROWS - rows) / (rows + below + 4)
+        ratio += (wanted - rows) / (rows + below + 4)
         run("do", "-s", session, "tree_banner", "--args", json.dumps({"ratio": ratio}))
+
+
+def cmd_cleaner(args):
+    """Have Claude clean up a node and what is below it, then leave its report. Run by rex-tree.lua.
+
+    It runs without a user, so it may only use the commands listed here, and
+    rtree refuses it the ones that type into terminals or start agents.
+    """
+    here = os.path.dirname(os.path.realpath(__file__))
+    with open(os.path.join(here, "../skill/cleanup.md")) as f:
+        prompt = f.read()
+    if os.path.isfile(RULES):
+        with open(RULES) as f:
+            prompt += "\n# The user's own rules for agents in this tree\n\n" + f.read()
+    prompt += "\nDo this clean-up now, in this session. Nobody is watching: don't ask, and put what needs the user in " \
+              "your report. You can only use rtree, with one command per call.\n"
+    allowed = ["check", "tidy", "ls", "read", "name", "about", "move"]
+    command = ["claude", "-p", "--output-format=json", "--no-session-persistence", "--permission-mode=manual",
+               "--tools=Bash", "--allowedTools=" + ",".join(f"Bash(rtree {c}:*)" for c in allowed),
+               "--disallowedTools=Bash(rex:*)"]
+    # The user's own shell, because Rex may not have its PATH.
+    line = f'PATH={shlex.quote(here)}:"$PATH" {shlex.join(command)}'
+    began = datetime.now()
+    try:
+        r = subprocess.run([os.environ.get("SHELL") or "/bin/zsh", "-lic", line], input=prompt, capture_output=True,
+                           text=True, timeout=CLEANUP_LIMIT, env={**os.environ, "REX_TREE_CLEANING": args.block})
+        said = None
+        for out in r.stdout.splitlines():  # a shell's startup files can print too
+            try:
+                said = json.loads(out).get("result") or said
+            except (ValueError, AttributeError):
+                pass
+        if not said or r.returncode:
+            said = f"The clean-up failed.\n\n{said or (r.stderr.strip() or r.stdout.strip())[-2000:]}"
+    except subprocess.TimeoutExpired:
+        said = f"The clean-up was stopped after {CLEANUP_LIMIT // 60} minutes."
+    with open(STATE) as f:
+        state = json.load(f)
+    path = next((p for p, n in state["nodes"].items() if n["block"] == args.block), None)
+    name = path and state["nodes"][path].get("name") or path or "a closed node"
+    with open(REPORT + ".tmp", "w") as f:
+        f.write(f"{began:%d %B %Y, %H:%M}: {name if path != '/' else 'the whole tree'}\n\n{said}\n")
+    os.replace(REPORT + ".tmp", REPORT)
 
 
 def main():
@@ -413,9 +616,17 @@ def main():
     move = sub.add_parser("move")
     move.add_argument("source", metavar="from")
     move.add_argument("target", metavar="to")
+    move.add_argument("--alone", action="store_true")
+    move.add_argument("--idle", action="store_true")
     name = sub.add_parser("name")
     name.add_argument("path")
     name.add_argument("name")
+    about = sub.add_parser("about")
+    about.add_argument("path")
+    about.add_argument("text")
+    sub.add_parser("check")
+    tidy = sub.add_parser("tidy")
+    tidy.add_argument("--named", action="store_true")
     color = sub.add_parser("color")
     color.add_argument("paths", nargs="+", metavar="path")
     color.add_argument("color")
@@ -423,11 +634,17 @@ def main():
     slot.add_argument("slot", choices=list(SLOTS))
     slot.add_argument("modifier")
     sub.add_parser("banner")
+    cleaner = sub.add_parser("cleaner")
+    cleaner.add_argument("block")
     args = p.parse_args(sys.argv[1:] or ["ls"])
     if args.cmd == "slot":
         cmd_slot(args)
     elif args.cmd == "banner":
         cmd_banner()
+    elif args.cmd == "cleaner":
+        cmd_cleaner(args)
+    elif CLEANING and args.cmd in ("send", "new", "start"):
+        die(f"a clean-up on its own can't {args.cmd}: put it in your report")
     else:
         globals()[f"cmd_{args.cmd}"](Tree(), args)
 

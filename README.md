@@ -55,14 +55,22 @@ Promoting keeps the name on the terminal that had it, and the colour on the
 whole group. Titles say where you are and what the keys reach. An unnamed node
 goes by its program's title, or its shell's folder.
 
-"Tree: Close Unused Terminals" closes nodes nothing was ever typed in.
+The command palette has "Tree: Open", and "Tree:" actions to name, describe, color
+and clean up a node, and to close unused terminals. The keys only act inside the
+Tree session; in other Rex sessions they reach the terminal.
 
-The command palette has "Tree: Open", "Tree: Name This Node" and "Tree: Color
-This Node and Below". The keys only
-act inside the Tree session; in other Rex sessions they reach the terminal.
+A parent has its name in big letters above it, then what it is for and a line for
+each child: its name, what it is about, its state, and how many nodes below it are
+working or waiting for you.
 
-A parent has its name in big letters above it. That label is a pane of its own,
-running `rtree banner`, which keeps itself 5 rows high.
+    Lessons, the booking page and the newsletter
+    E lessons      Draft lesson 3                            working
+    R booking      Add the waiting list          2 below, 1 blocked
+
+This label is a pane of its own, running `rtree banner`, and sets its own height.
+It reads the states from Rex every 5 seconds, so it stays right while the agents
+are idle, and uses none of their quota. An agent or you set the description, with
+`rtree about . 'TEXT'` or "Tree: Describe This Node".
 
 ## The map
 
@@ -88,6 +96,24 @@ shows the result in the map, unfolded.
 
 Unnamed shells in the home directory with nothing else below them fold into one
 row, and search leaves them out.
+
+## Cleaning up
+
+In the map, C offers to clean up the node under the cursor and all below it, or
+the whole tree. It starts Claude Code in the background, which closes terminals
+that were never used, puts an only child in the place of its unused parent, names
+and describes the parents, and writes a report: what it changed, which nodes wait
+for you, and what it left for you to decide. C, then L, shows the last report.
+You can also ask an agent in any node to clean up. It follows
+[`skill/cleanup.md`](skill/cleanup.md).
+
+A clean-up never closes or types into a terminal that was used, and never moves a
+working agent. The one in the background can only use `rtree`, without the commands
+that type into terminals or start agents, and stops after 30 minutes. It uses your
+Claude quota.
+
+To run it on a schedule, see [Your own settings](#your-own-settings). `rtree check`
+lists what is untidy without an agent, and `rtree tidy` closes the unused terminals.
 
 ## Colours
 
@@ -122,15 +148,23 @@ nothing is started.
 paths change: the terminals keep running, with their names and own colours, and
 inherited colours follow the new parent. The screen stays as it is, except that
 a group on screen gains or loses the square. If you are typing in the child that
-leaves, the screen goes with it to its new group.
+leaves, the screen goes with it to its new group. `rtree move --alone e e/d` moves
+only a parent's own terminal into an empty slot below it, if its work belongs there.
 
 ## Your own settings
 
-Both are optional, and live in Rex's config folder, `~/.config/rex`, not in this
+All are optional, and live in Rex's config folder, `~/.config/rex`, not in this
 repo:
 
 - `init.lua`: put `rex_tree = { modifier = "ctrl+alt" }` above the `require` line
   to use ⌃⌥ in place of ⌥, if you type accents with ⌥ or your shell uses it.
+- `init.lua`, in the same table: `cleanup = "07:30"` cleans up the whole tree every
+  day at that time. It can have weekdays and several times, such as
+  `"mon 07:30, fri 18:00"`. There is no schedule unless you set one. After
+  `rex config reload`, it starts to count when you next move in the tree. A time
+  that passes while the computer sleeps runs once when it wakes, and a run is
+  skipped if the last one is still going. After the Rex server restarts, it counts
+  again from your next move in the tree.
 - `rex-tree.md`: your own rules for agents, in plain words, such as which panes
   only coordinate. `rtree` points agents to it, and it wins over the skill.
 
@@ -148,6 +182,9 @@ restart, so the map stays valid.
 
 The map is a floating pane running `bin/rtree-map`. It asks the `tree_info`
 action what to show, and closes itself or jumps with `tree_map` and `tree_go`.
+
+Rex has timers only in scripts that keep running, not in its config. So the label
+above the parent, which always runs, is also the clock for scheduled clean-ups.
 
 `bin/rtree` is the agents' side. It finds its own node from `REX_BLOCK` and only
 shows what is below. That scope is a convention, not a sandbox: an agent that
@@ -191,9 +228,10 @@ which includes compressed memory, without what the agents had started themselves
 | File | What it is |
 |---|---|
 | `rex-tree.lua` | The plugin: the tree, the keys and the actions |
-| `bin/rtree` | The command for agents, and the big name above a parent |
+| `bin/rtree` | The command for agents, and the label above a parent |
 | `bin/rtree-map` | The map and the search |
-| `skill/` | Tells a coding agent how to use `rtree` |
+| `bin/rtree_common.py` | What those two share |
+| `skill/` | Tells a coding agent how to use `rtree`, clean up, and give an overview |
 | `test.py` | End-to-end tests |
 | `screenshots/` | The pictures on this page |
 

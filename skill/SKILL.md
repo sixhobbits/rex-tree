@@ -21,12 +21,18 @@ rtree start r 'api tests' ~/code/api 'Read /full/path/brief.md and do it'
                           # new node running Claude in that folder
 rtree move e/d r/f        # move that node and all below it to an empty slot
 rtree name . 'hobby'      # name your own node
+rtree about . 'Lessons and the booking page'
+                          # what an area is for; shown above it and in the map
+rtree check               # what is untidy at and below your node
 rtree color e r/d blue    # color those nodes and everything below them
 rtree color e off         # back to the color inherited from above
 ```
 
 If `rtree` names a file with the user's own rules, read it before you go on.
 Where it differs from this skill, it wins.
+
+To clean up or tidy the tree, follow `cleanup.md`, beside this file. For an overview
+of what is below, follow `overview.md`.
 
 ## Which pane does the work
 
@@ -80,7 +86,7 @@ Read its screen to see that it started, and tell the user where the work went.
 - `send` types into whatever is running there. Read the screen first, and only
   send to hand down a task as above, or when the user asked for something that
   needs it.
-- `move` only when the user asks to rearrange the tree. Terminals keep running,
+- `move` only when the user asks to rearrange or clean up the tree. Terminals keep running,
   but paths change: run `rtree` again before using one.
 - A permission mode is not an approval. If the user must approve a step, such as a
   push or a pull request, the pane that does it still needs that approval. When

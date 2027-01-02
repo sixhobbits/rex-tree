@@ -18,10 +18,22 @@ local STATE_DIR = os.getenv("REX_TREE_STATE_DIR") or (HOME .. "/.local/state/rex
 local STATE = STATE_DIR .. "/tree.json"
 
 -- Settings come from a global table, set in init.lua before this is required:
---   rex_tree = { modifier = "ctrl+alt" }
+--   rex_tree = { modifier = "ctrl+alt", cleanup = "mon 07:30, 18:00" }
+local SETTINGS = rawget(_G, "rex_tree") or {}
 local MODIFIERS = { alt = "⌥", ["ctrl+alt"] = "⌃⌥" }
-local MOD = (rawget(_G, "rex_tree") or {}).modifier or "alt"
+local MOD = SETTINGS.modifier or "alt"
 local KEY = MODIFIERS[MOD] or error('rex_tree.modifier must be "alt" or "ctrl+alt"', 0)
+-- When to clean up the whole tree: times of day, each with an optional weekday.
+local CLEANUP = SETTINGS.cleanup or nil
+if CLEANUP then
+  local days = { [""] = true, mon = true, tue = true, wed = true, thu = true, fri = true, sat = true, sun = true }
+  for entry in (tostring(CLEANUP) .. ","):gmatch("%s*(.-)%s*,") do
+    local day, hour, minute = entry:match("^(%a*)%s*(%d%d?):(%d%d)$")
+    if not (day and days[day] and tonumber(hour) < 24 and tonumber(minute) < 60) then
+      error('rex_tree.cleanup must be times such as "07:30" or "mon 07:30, fri 18:00"', 0)
+    end
+  end
+end
 local SOURCE = debug.getinfo(1, "S").source:gsub("^@", "")
 
 -- Results of calls that must succeed.
@@ -57,6 +69,7 @@ local function load_state()
 end
 
 local function save_state(st)
+  st.cleanup = CLEANUP -- for the label, which keeps the time
   local tmp = STATE .. ".tmp"
   local f, err = io.open(tmp, "w")
   if not f then
@@ -79,6 +92,11 @@ local function parent(path)
   if path == "/" then return nil end
   local up = path:match("^(.*)/[^/]+$")
   return up == "" and "/" or up
+end
+
+-- Whether a path is this node or anything below it.
+local function within(path, top)
+  return top == "/" or (path .. "/"):sub(1, #top + 1) == top .. "/"
 end
 
 local function check_path(path)
@@ -198,6 +216,38 @@ local function breadcrumb(st, path)
   return table.concat(parts, " › ")
 end
 
+-- Whether a terminal is at a shell.
+local function at_shell(st, block)
+  local r = rex.call("block.method", { session_id = st.session_id, block_id = block, method = "process", args = {} })
+  return r and r.foreground and SHELLS[r.foreground.name] or false
+end
+
+-- Whether a terminal shows nothing but a shell's first prompt, with nothing typed.
+local function blank(st, block)
+  if not at_shell(st, block) then return false end
+  local screen = rex.call("block.method", {
+    session_id = st.session_id, block_id = block, method = "format", args = { trim = true } })
+  if not (screen and type(screen.content) == "string") then return false end
+  local text = screen.content:gsub("^Last login:[^\n]*\n", ""):gsub("%s+$", "")
+  return not text:find("\n") and text:match("[$%%#]$") ~= nil and not text:match("[$%%#].*[$%%#]$")
+end
+
+-- An unused node: no name, color or description, and a blank terminal or none.
+-- named: a name, color or description doesn't count as use.
+local function unused(st, live, path, named)
+  local n = st.nodes[path]
+  if path == "/" or not named and (n.name or n.color or n.about) then return false end
+  return not live[n.block] or blank(st, n.block)
+end
+
+-- What the program in a node says it is doing, such as "working".
+local function state_of(st, path)
+  local r = rex.call("block.method", { session_id = st.session_id, block_id = st.nodes[path].block,
+    method = "program_status", args = {} })
+  local record = r and (r.records or {})[1]
+  return record and record.state
+end
+
 -- A parent is a node with children. Its own terminal is the S of its group.
 local function is_parent(st, live, path)
   if path == "/" then return true end
@@ -268,7 +318,7 @@ local function relabel(st, live, hint, hint_path)
     call(st, "set_block_label", { block_id = st.banner, label = KEY .. "N names this" })
   end
   if st.staged then
-    label = KEY .. "S  " .. label
+    label = KEY .. "S  " .. label .. (node.about and "  ·  " .. node.about or "")
   else
     local group = st.group
     local up = path == group and parent(path) or path ~= group and group or nil
@@ -536,6 +586,11 @@ local function go(path, view, group)
   local live = live_blocks(st)
   prune(st, live)
   if view ~= nil then st.view = view end
+  -- When its server restarts, Rex brings the label back as a plain shell.
+  if st.banner and live[st.banner] and at_shell(st, st.banner) then
+    must(rex.call("block.close", { session_id = st.session_id, block_id = st.banner }))
+    live[st.banner], st.banner = nil, nil
+  end
   local block = ensure(st, live, path)
   group = group or is_parent(st, live, path) and path or parent(path)
   local shown = st.view and group or path
@@ -689,30 +744,38 @@ rex.action{
 
 rex.action{
   name = "tree_info", title = "Tree: Describe Every Node",
-  description = "Used by the map: what each node is called, what runs there, and its state.",
-  run = function()
+  description = "Used by the map, the label and rtree check: what each node is called, what runs there, and its state.",
+  -- unused and agents ask for more: what is unused, and how to resume the agents.
+  args = { under = "string?", unused = "boolean?", agents = "boolean?" },
+  run = function(_, args)
     local st = open()
     local live = live_blocks(st)
     local nodes = {}
     for path, n in pairs(st.nodes) do
-      if path == "/" or exists(st, live, path) then
-        local node = { path = path, name = name_of(st, path), named = n.name ~= nil, color = n.color }
+      if within(path, args.under or "/") and (path == "/" or exists(st, live, path)) then
+        local node = { path = path, name = name_of(st, path), named = n.name ~= nil, color = n.color, about = n.about,
+          alive = live[n.block] ~= nil }
         if live[n.block] then
           local function ask(method)
             return rex.call("block.method", {
               session_id = st.session_id, block_id = n.block, method = method, args = {} }) or {}
           end
           local fg = ask("process").foreground
-          local record = (ask("program_status").records or {})[1]
           node.cwd = fg and fg.cwd
           node.program = fg and not SHELLS[fg.name] and fg.name or nil
           node.title = ask("title").title
-          node.state = record and record.state
+          node.status = ask("program_status").records
+          node.state = node.status and node.status[1] and node.status[1].state
+          if args.agents then node.resume = ask("program_resume_records").records end
+        end
+        if args.unused then
+          node.blank = unused(st, live, path, true)
+          node.unused = node.blank and unused(st, live, path)
         end
         nodes[#nodes + 1] = node
       end
     end
-    return { at = st.map_at or st.current, nodes = nodes }
+    return { at = st.map_at or st.current, nodes = nodes, cleaning = live[st.cleaner or ""] ~= nil }
   end,
 }
 
@@ -728,27 +791,17 @@ rex.action{
   end,
 }
 
--- An unused terminal: no name or color, and nothing but a first prompt.
-local function unused(st, path)
-  local n = st.nodes[path]
-  if path == "/" or n.name or n.color then return false end
-  local args = { session_id = st.session_id, block_id = n.block, method = "process", args = {} }
-  local r = rex.call("block.method", args)
-  if not (r and r.foreground and SHELLS[r.foreground.name]) then return false end
-  args.method, args.args = "format", { trim = true }
-  local screen = rex.call("block.method", args)
-  if not (screen and type(screen.content) == "string") then return false end
-  local text = screen.content:gsub("^Last login:[^\n]*\n", ""):gsub("%s+$", "")
-  return not text:find("\n") and text:match("[$%%#]$") ~= nil and not text:match("[$%%#].*[$%%#]$")
-end
-
 rex.action{
-  name = "tree_tidy", title = "Tree: Close Unused Terminals", args = { confirmed = "boolean?" },
+  name = "tree_tidy", title = "Tree: Close Unused Terminals",
+  args = { path = "string?", confirmed = "boolean?", named = "boolean?" },
   description = "Closes nodes where nothing was ever typed, with no name, color or used node below them.",
   run = function(_, args)
+    local top = check_path(args.path or "/")
     local function find()
       local st = open()
       local live = live_blocks(st)
+      prune(st, live)
+      local focused = focused_block(st)
       local close = {}
       -- True if this node and all below it can go.
       local function visit(path)
@@ -757,28 +810,60 @@ rex.action{
           if exists(st, live, child(path, s)) and not visit(child(path, s)) then all = false end
         end
         local n = st.nodes[path]
-        if not all or not n or path == st.current then return false end
-        if live[n.block] and not unused(st, path) then return false end
-        if live[n.block] then close[#close + 1] = path end
+        if not all or not n or path == top or path == st.current or n.block == focused then return false end
+        if live[n.block] then
+          if not unused(st, live, path, args.named) then return false end
+          close[#close + 1] = path
+        end
         return true
       end
-      visit("/")
-      return st, close
+      visit(top)
+      return st, live, close, focused
     end
-    local st, close = find()
-    if #close == 0 then return { closed = 0 } end
+    local st, live, close, focused = find()
+    save_state(st)
+    if #close == 0 then return { closed = {} } end
     if not args.confirmed then
       local answer = rex.ui.pick{ title = "Close " .. #close .. " unused terminals?", items = {
         { id = "yes", title = "Close " .. #close .. " unused terminals" },
         { id = "no", title = "Keep them" } } }
       if answer ~= "yes" then return end
-      st, close = find()
+      st, live, close, focused = find()
     end
+    local on_stage = false
     for _, path in ipairs(close) do
-      must(rex.call("block.close", { session_id = st.session_id, block_id = st.nodes[path].block }))
+      local id = st.nodes[path].block
+      on_stage = on_stage or parent(path) == st.current
+      must(rex.call("block.close", { session_id = st.session_id, block_id = id }))
+      live[id] = nil
     end
-    go(st.current)
-    return { closed = #close }
+    prune(st, live)
+    if st.staged and on_stage then restage(st, live, st.current, focused) end
+    save_state(st)
+    relabel(st, live_blocks(st))
+    paint(st)
+    return { closed = close }
+  end,
+}
+
+rex.action{
+  name = "tree_cleanup", title = "Tree: Clean Up This Node and Below", keywords = "tidy summarise agent",
+  description = "Starts an agent in the background that follows skill/cleanup.md, unless one is still at it.",
+  args = { path = "string?", scheduled = "boolean?" },
+  run = function(ctx, args)
+    local st = open()
+    local path = args.scheduled and "/" or args.path and check_path(args.path) or here(st, ctx.block_id)
+    if not st.nodes[path] then error("no node at " .. path, 0) end
+    local busy = st.cleaner and live_blocks(st)[st.cleaner]
+    if args.scheduled and (busy or not CLEANUP) then
+      save_state(st)
+      return { started = false }
+    end
+    if busy then error("a clean-up is still running", 0) end
+    st.cleaner = must(call(st, "new_block", { flavor = SHELL, label = "Clean-up", options = {
+      shell = "none", command = { program("rtree"), "cleaner", st.nodes[path].block } } })).block_id
+    save_state(st)
+    return { started = true }
   end,
 }
 
@@ -808,13 +893,20 @@ rex.action{
 
 rex.action{
   name = "tree_new", title = "Tree: Create Node in Background",
-  args = { path = "string", name = "string?", cwd = "string?" },
+  args = { path = "string", name = "string?", cwd = "string?", reuse = "boolean?" },
   run = function(_, args)
     local path = check_path(args.path)
     local st = open()
     local live = live_blocks(st)
     prune(st, live)
-    if exists(st, live, path) then error(path .. " already exists", 0) end
+    if exists(st, live, path) then
+      local n = st.nodes[path]
+      if not (args.reuse and n and live[n.block] and blank(st, n.block)) then error(path .. " already exists", 0) end
+      n.name = args.name or n.name
+      save_state(st)
+      relabel(st, live)
+      return { path = path, block_id = n.block, reused = true }
+    end
     if not exists(st, live, parent(path)) then error("no node at " .. parent(path), 0) end
     st.nodes[path] = nil
     local block = ensure(st, live, path, args.cwd)
@@ -828,27 +920,76 @@ rex.action{
   end,
 }
 
+-- Move only a parent's own terminal into an empty slot below it. A new terminal
+-- takes its place, with the name, color and description, which are the area's.
+local function step_down(st, live, from, to)
+  local n, focused, cwd = st.nodes[from], focused_block(st), cwd_of(st, from)
+  local block = n.block
+  if not live[block] then error("no terminal at " .. from, 0) end
+  st.nodes[to], n.block = { block = block }, ""
+  ensure(st, live, from, cwd)
+  if st.current == from then
+    -- It is on the stage, so the stage goes with it, as when promoting.
+    st.current = to
+    save_state(st)
+    st = go(to)
+    local now = live_blocks(st)[focused]
+    if now and now.window_id then must(call(st, "focus_block", { block_id = focused })) end
+    return
+  end
+  if st.staged and parent(from) == st.current then
+    restage(st, live, focused == block and from or st.current, focused)
+  end
+  save_state(st)
+  relabel(st, live_blocks(st))
+  paint(st)
+end
+
 rex.action{
   name = "tree_move", title = "Tree: Move a Node and Everything Below It",
   description = "Changes only paths: every terminal keeps running, with its name and own color.",
-  args = { from = "string", to = "string" },
+  -- alone: see step_down. idle: refuse if a working agent would lose its path, or
+  -- those it uses. by: the node that asks, which is always working.
+  args = { from = "string", to = "string", alone = "boolean?", idle = "boolean?", by = "string?" },
   run = function(_, args)
     local from, to = check_path(args.from), check_path(args.to)
     local st = open()
     local live = live_blocks(st)
     prune(st, live)
-    if from == "/" then error("the top of the tree can't move", 0) end
+    if from == "/" and not args.alone then error("the top of the tree can't move", 0) end
     if not exists(st, live, from) then error("no node at " .. from, 0) end
-    if exists(st, live, to) then error(to .. " already exists", 0) end
-    if (to .. "/"):sub(1, #from + 1) == from .. "/" then error(to .. " is inside " .. from, 0) end
-    if not exists(st, live, parent(to)) then error("no node at " .. parent(to), 0) end
+    -- An unused terminal gives up its place to its only child.
+    local replaces = parent(from) == to and count_children(st, live, to) == 1 and unused(st, live, to)
+      and st.current ~= to and st.nodes[to].block ~= focused_block(st)
+    if exists(st, live, to) and not replaces then error(to .. " already exists", 0) end
+    if args.alone and parent(to) ~= from then error("alone, a terminal only moves to a slot of its own", 0) end
+    if within(to, from) and not args.alone then error(to .. " is inside " .. from, 0) end
+    if to ~= "/" and not exists(st, live, parent(to)) then error("no node at " .. parent(to), 0) end
+    if args.idle then
+      for path in pairs(st.nodes) do
+        local state = path ~= args.by and (args.alone and path == from or not args.alone and within(path, from)
+          or path ~= from and within(from, path)) and state_of(st, path)
+        if state == "working" or state == "running" then error(path .. " is " .. state .. ", so nothing moved", 0) end
+      end
+    end
+    if args.alone then
+      step_down(st, live, from, to)
+      return { path = to }
+    end
 
     local function moved(path)
-      if path and (path .. "/"):sub(1, #from + 1) == from .. "/" then return to .. path:sub(#from + 1) end
+      if path and within(path, from) then return to .. path:sub(#from + 1) end
       return path
     end
     local nodes = {}
-    for path, n in pairs(st.nodes) do nodes[moved(path)] = n end
+    for path, n in pairs(st.nodes) do
+      if path ~= to then nodes[moved(path)] = n end
+    end
+    if replaces then
+      local id = st.nodes[to].block
+      if live[id] then must(rex.call("block.close", { session_id = st.session_id, block_id = id })) end
+      live[id] = nil
+    end
     -- One terminal alone on the stage keeps its place. If it is the one that
     -- moved, its group is now the one above its new path.
     local alone_in_group = st.current == from and st.group ~= from
@@ -887,6 +1028,23 @@ rex.action{
 }
 
 rex.action{
+  name = "tree_about", title = "Tree: Describe This Node", args = { path = "string?", text = "string?" },
+  description = "One line on what the node and those below it are for. The label and the map show it.",
+  run = function(ctx, args)
+    local st = open()
+    local path = args.path and check_path(args.path) or here(st, ctx.block_id)
+    if not st.nodes[path] then error("no node at " .. path, 0) end
+    local text = args.text or rex.ui.input{ title = "What " .. breadcrumb(st, path) .. " is for", value = st.nodes[path].about }
+    if not text then return end
+    st = open() -- the prompt may have been open for a while
+    st.nodes[path].about = text ~= "" and text or nil
+    save_state(st)
+    relabel(st, live_blocks(st))
+    return { path = path, about = text }
+  end,
+}
+
+rex.action{
   name = "tree_color", title = "Tree: Color This Node and Below",
   args = { path = "string?", color = "string?" },
   run = function(ctx, args)
@@ -905,7 +1063,7 @@ rex.action{
     save_state(st)
     -- Paint again even if nothing changed: a program may have reset the color.
     for p, n in pairs(st.nodes) do
-      if (p .. "/"):sub(1, #path + 1) == path .. "/" or path == "/" then painted[n.block] = "?" end
+      if within(p, path) then painted[n.block] = "?" end
     end
     paint(st)
     return { path = path, color = st.nodes[path].color }

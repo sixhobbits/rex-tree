@@ -2,7 +2,7 @@
 """End-to-end test of rex-tree against a throwaway Rex server.
 
 Runs its own server, socket and state directory, so the real one is untouched.
-The parts, "tree", "map", "move", "start", "install" and "fold", run at the same time.
+The parts, "tree", "map", "move", "start", "install", "clean" and "fold", run at the same time.
 Name one to run only that.
 """
 import importlib.machinery
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = tempfile.mkdtemp(prefix="rt", dir="/tmp")
@@ -523,12 +524,19 @@ def move():
     check("no terminal was restarted or closed", pids() == started, (pids(), started))
 
 
+def load(name):
+    """One of the programs in bin, in this process."""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, f"{HERE}/bin")
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), f"{HERE}/bin/{name}")
+    program = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(program)
+    return program
+
+
 def big_map(at="/e/e/e/e"):
     """The map program, in this process, on an invented tree of 105 panes in 6 levels."""
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("rtree_map", f"{HERE}/bin/rtree-map")
-    program = importlib.util.module_from_spec(importlib.util.spec_from_loader("rtree_map", loader))
-    loader.exec_module(program)
+    program = load("rtree-map")
     paths = ["/"] + [f"/{a}" for a in "erdf"] + [f"/{a}/{b}" for a in "erdf" for b in "erdf"]
     paths += [f"/{a}/{b}/{c}" for a in "erdf" for b in "erd" for c in "erd"]
     paths += [f"/{a}/{b}/e/{d}" for a in "erdf" for b in "erd" for d in "er"]
@@ -555,6 +563,7 @@ def drawn(view, height, columns=100):
 
 
 def fold():
+    schedules()
     program, view = big_map()
     everything = len(view.tree.nodes)
     name = lambda p: "n" + p.replace("/", "")
@@ -658,6 +667,10 @@ def restart(server, before):
     check("every node survives a server restart", not lost, lost)
     press("d")
     solo("/d", "navigation works after a restart")
+    press("s")
+    wait_for("the label runs again", lambda: "█▄▄▄█" in rex("capture", "-b", state()["banner"]))
+    check("and so does the label", True)
+    press("d")
 
     rex("block", "call", "-b", block("/d"), "write", json.dumps({"data": "exit\r"}))
     time.sleep(1.5)
@@ -744,6 +757,200 @@ def start_agents():
     check("and a folder that doesn't", r.returncode and "no folder" in r.stderr and state()["nodes"] == nodes, r)
 
 
+# Reports a state to the terminal, as agents do, and stays.
+BUSY = """import sys, time
+sys.stdout.write("\\x1b]7501;state=%s:app=test\\x1b\\\\" % sys.argv[1])
+sys.stdout.flush()
+time.sleep(600)
+"""
+
+
+def clean_up():
+    """The commands and the schedule of a clean-up, with a stand-in for claude."""
+    os.makedirs(f"{ROOT}/bin")
+    with open(f"{ROOT}/busy.py", "w") as f:
+        f.write(BUSY)
+    # It tries what a clean-up may and may not do, then waits to be let go.
+    with open(f"{ROOT}/bin/claude", "w") as f:
+        f.write(f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+run = lambda *a: subprocess.run(["rtree", *a], capture_output=True, text=True)
+tries = {{a[0]: run(*a).returncode for a in (["ls"], ["send", "e", "x"], ["new", "e/f"], ["start", "e/f", "x", "/", "x"])}}
+with open("{ROOT}/ran.tmp", "w") as f:
+    json.dump({{"argv": sys.argv[1:], "prompt": sys.stdin.read(), "tries": tries, "ls": run("ls").stdout}}, f)
+os.rename("{ROOT}/ran.tmp", "{ROOT}/ran")
+while not os.path.exists("{ROOT}/go"):
+    time.sleep(0.1)
+print(json.dumps({{"result": "Changed: nothing"}}))
+""")
+    os.chmod(f"{ROOT}/bin/claude", 0o755)
+    rex("new", "Other")
+    rex("do", "tree_open", check=False)
+    session = state()["session_id"]
+    do = lambda action, **args: json.loads(rex("do", "-s", session, action, "--json", "--args", json.dumps(args)) or "{}")
+
+    def rtree(*args, at="/"):
+        return subprocess.run([f"{HERE}/bin/rtree", *args], capture_output=True, text=True,
+                              env={**ENV, "REX_BLOCK": block(at)})
+
+    def busy(path, what):
+        rex("send", "-b", block(path), "--", f"python3 {ROOT}/busy.py {what}")
+        rex("send-key", "-b", block(path), "enter")
+        wait_for(f"{path} is {what}", lambda: what in rtree("ls").stdout)
+
+    # /e and /e/d are unused, and hide /e/d/r. /r has a subject's work in it. /d is unused, over two.
+    for path, name in (("/e", ""), ("/e/d", ""), ("/e/d/r", "Lessons"), ("/e/d/f", ""), ("/r", "Shop"), ("/r/e", "Photos"),
+                       ("/r/r", "Prices"), ("/d", ""), ("/d/e", "One"), ("/d/r", "Two"), ("/f", ""), ("/f/e", "")):
+        do("tree_new", path=path, **({"name": name} if name else {}))
+    time.sleep(1.5)
+    rex("send", "-b", block("/f/e"), "--", "half a comm")  # typed, but not sent
+    busy("/r/r", "blocked")
+    out = rtree("check").stdout
+    check("rtree check finds unused nodes", "rtree tidy closes:\n  e/d/f\n" in out, out)
+    check("  and unused parents of one child, deepest first", "rtree move --idle e/d/r e/d\n  rtree move --idle e/d e\n" in out, out)
+    check("  and parents with no agent, name or description", "only a shell, so no agent:\n  . (Command)\n  d (~)\n  r (Shop)\n" in out
+          and "no name:\n  . (Command)\n  d (~)\n" in out and out.count("r (Shop)") == 2, out)
+    check("  and named ones where nothing was typed", "closes them:\n  d/e (One)\n  d/r (Two)\n  e/d/r (Lessons)\n  r/e (Photos)\n" in out, out)
+    check("  and who waits for the user", "Waiting for the user:\n  r/r (Prices)" in out, out)
+
+    used = {p: n["block"] for p, n in state()["nodes"].items()}
+    r = rtree("tidy", at="/r")
+    check("rtree tidy only looks below the caller", "nothing" in r.stdout and {p: n["block"] for p, n in state()["nodes"].items()} == used, r)
+    r = rtree("tidy")
+    check("rtree tidy closes unused terminals, and no others", r.stdout == "closed e/d/f\n"
+          and set(used) - set(state()["nodes"]) == {"/e/d/f"}, (r, state()))
+
+    do("tree_new", path="/f/r", name="Brief")
+    do("tree_new", path="/f/d")
+    time.sleep(1)
+    rex("block", "call", "-b", block("/f/d"), "write", json.dumps({"data": "exit\r"}))
+    wait_for("a closed terminal leaves the list", lambda: "f/d" not in rtree("ls").stdout)
+    check("  though its slot is still in the state", "/f/d" in state()["nodes"])
+    r = rtree("tidy", at="/f")
+    check("tidy forgets closed terminals, even with nothing to close", "nothing" in r.stdout and "/f/d" not in state()["nodes"]
+          and "/f/r" in state()["nodes"], (r, state()))
+    r = rtree("tidy", "--named", at="/f")
+    check("and with --named closes blank ones that have a name, but not one with text", r.stdout == "closed r\n"
+          and "/f/e" in state()["nodes"], (r, state()))
+
+    busy("/e/d/r", "working")
+    lessons, before = block("/e/d/r"), state()["nodes"]
+    r = rtree("move", "--idle", "e/d/r", "e/d")
+    check("move --idle leaves a working agent", r.returncode and "working" in r.stderr and state()["nodes"] == before, r)
+    r = rtree("move", "r/e", "r")
+    check("a used parent doesn't give up its place", r.returncode and "already exists" in r.stderr, r)
+    r = rtree("move", "d/e", "d")
+    check("nor one of two children", r.returncode and "already exists" in r.stderr, r)
+    rex("send-key", "-b", lessons, "ctrl+c")
+    wait_for("the agent stops", lambda: "working" not in rtree("ls").stdout)
+    gone = {block("/e"), block("/e/d")}
+    for args in (("e/d/r", "e/d"), ("e/d", "e")):
+        r = rtree("move", "--idle", *args)
+        check_quietly("the move works", r.returncode == 0, r)
+    check("an only child takes the place of its unused parents", block("/e") == lessons and "/e/d" not in state()["nodes"]
+          and state()["nodes"]["/e"]["name"] == "Lessons" and not gone & all_blocks(), state())
+
+    # The shop's own terminal holds work on one subject.
+    do("tree_color", path="/r", color="#3c82f0")
+    r = rtree("about", "r", "Products,  photos and prices")
+    check("rtree about describes a node", state()["nodes"]["/r"]["about"] == "Products, photos and prices", r)
+    shop = block("/r")
+    busy("/r", "working")
+    before = state()["nodes"]
+    for args in (("--alone", "--idle", "r", "r/d"), ("--alone", "r", "e/d"), ("--alone", "r", "r/e")):
+        r = rtree("move", *args)
+        check("move refuses " + " ".join(args), r.returncode and state()["nodes"] == before, r)
+    r = rtree("move", "--alone", "r", "r/d")
+    nodes = state()["nodes"]
+    check("move --alone moves only that terminal, and the area keeps its name", r.returncode == 0 and block("/r/d") == shop
+          and block("/r") in all_blocks() - {shop} and nodes["/r"]["name"] == "Shop" and "about" in nodes["/r"]
+          and "name" not in nodes["/r/d"] and block("/r/e") == before["/r/e"]["block"], (r, state()))
+    do("tree_go", path="/r/d", view=True)
+    do("tree_go", path="/r", view=True)
+    here = block("/r")
+    r = rtree("move", "--alone", "r", "r/f")
+    rects, focus, *_ = stage()
+    check("on screen, the user stays in the terminal that moves", r.returncode == 0 and focus == here == block("/r/f")
+          and len(rects) == 5 and block("/r") in rects, (r, rects, state()))
+
+    # The label. Its children come from the tree, with no agent involved.
+    shown = lambda: rex("capture", "-b", state()["banner"])
+    listed = (r"\n Products, photos and prices\s*\n E Photos.*\n R Prices .* blocked\s*\n D .* working\s*\n F ")
+    wait_for("the label lists the children", lambda: re.search(listed, shown()))
+    check("the label describes the parent and lists each child with its state", True)
+    # Without a window, panes here keep their size, so only what the label asks for can be checked.
+    check("it asks for room for them", load("rtree").banner_rows(state()) == 11)
+    rex("send-key", "-b", block("/r/r"), "ctrl+c")
+    wait_for("it changes when a child does", lambda: "blocked" not in shown())
+    check("the title has the description", label("/r").endswith("Products, photos and prices"), label("/r"))
+
+    # A blank parent can get an agent, but one where something was typed can't.
+    for path, ok in (("/d", True), ("/f/e", False)):
+        r = subprocess.run(["rex", "-S", SOCK, "do", "-s", session, "tree_new", "--json", "--args",
+                            json.dumps({"path": path, "name": "Used", "reuse": True})], capture_output=True, text=True, env=ENV)
+        check(f"starting an agent in {'a blank' if ok else 'a used'} terminal {'works' if ok else 'is refused'}",
+              (r.returncode == 0 and json.loads(r.stdout)["block_id"] == block(path)) == ok, r)
+
+    # A clean-up from the map, for the node under the cursor.
+    box = open_map()
+    map_shows(box, "C clean up")
+    rex("send", "-b", box, "--", "ssec")
+    map_shows(box, "T Lessons and below")
+    rex("send", "-b", box, "--", "t")
+    map_shows(box, "Cleaning up in the background")
+    wait_for("the agent runs", lambda: os.path.exists(f"{ROOT}/ran"))
+    with open(f"{ROOT}/ran") as f:
+        ran = json.load(f)
+    check("it gets the instructions, and only the harmless commands", "# Cleaning up the tree" in ran["prompt"]
+          and "--permission-mode=manual" in ran["argv"] and not re.search("rtree (send|new|start|transcript)", " ".join(ran["argv"])), ran)
+    check("it sees the node it was started for", ran["ls"].startswith(".  Lessons"), ran["ls"])
+    check("rtree refuses it the others", ran["tries"]["ls"] == 0 and all(ran["tries"][c] for c in ("send", "new", "start")), ran["tries"])
+    rex("send", "-b", box, "--", "ca")
+    map_shows(box, "still running")
+    check("a second one is refused, and a scheduled one is skipped", do("tree_cleanup", scheduled=True) == {"started": False})
+    open(f"{ROOT}/go", "w").close()
+    map_shows(box, "The clean-up is done")
+    rex("send", "-b", box, "--", "cl")
+    map_shows(box, "Changed: nothing")
+    check("the map shows the report", ": Lessons" in rex("capture", "-b", box), rex("capture", "-b", box))
+    check("its terminal is gone", all_blocks() == {n["block"] for n in state()["nodes"].values()}
+          | set(state()["empty"]) | {state()["banner"], box}, state())
+    rex("send-key", "-b", box, "escape")
+    map_shows(box, "E R D F down")
+
+    # The schedule.
+    os.remove(f"{ROOT}/ran")
+    check("there is no schedule unless it is set", "cleanup" not in state() and do("tree_cleanup", scheduled=True) == {"started": False})
+    at = time.strftime("%H:%M", time.localtime(time.time() + 70))  # at least 10 seconds from now
+    with open(f"{ROOT}/init.lua", "w") as f:
+        f.write(f'rex_tree = {{ cleanup = "{at}" }}\nrequire("rex-tree")\n')
+    rex("config", "reload")
+    do("tree_go", path="/r")
+    check("a schedule is kept for the label, which is the clock", state()["cleanup"] == at, state())
+    for _ in range(80):
+        if os.path.exists(f"{ROOT}/ran"):
+            break
+        time.sleep(1)
+    with open(f"{ROOT}/ran") as f:
+        check("it starts at its time, on the whole tree", re.search(r"^  e  Lessons(.*\n)+  r  Shop", json.load(f)["ls"], re.M))
+    with open(f"{ROOT}/init.lua", "w") as f:
+        f.write('rex_tree = { cleanup = "25:00" }\nrequire("rex-tree")\n')
+    r = subprocess.run(["rex", "-S", SOCK, "config", "reload"], capture_output=True, text=True, env=ENV)
+    check("a time that can't be is refused", "07:30" in r.stdout + r.stderr, r)
+
+
+def schedules():
+    due = load("rtree").due
+    at = lambda day, clock: datetime.fromisoformat(f"2027-01-0{day} {clock}:30")  # the 4th is a Monday
+    for spec, before, now, want in (
+            ("07:30", at(4, "07:29"), at(4, "07:30"), True), ("07:30", at(4, "07:30"), at(4, "07:31"), False),
+            ("mon 07:30", at(4, "07:29"), at(4, "07:30"), True), ("tue 07:30", at(4, "07:29"), at(4, "07:30"), False),
+            ("7:30, Fri 18:00", at(8, "17:59"), at(8, "18:00"), True), ("23:59", at(4, "23:58"), at(5, "00:10"), True),
+            ("mon 07:30", at(3, "20:00"), at(6, "09:00"), True), ("mon 07:30", at(5, "20:00"), at(8, "09:00"), False)):
+        check_quietly(f"{spec} between {before} and {now}", due(spec, before, now) == want, want)
+    check("a time is due once, on its day, and after the computer slept through it", True)
+
+
 def install():
     """The README's own install steps, then the optional settings."""
     home = ENV["HOME"]
@@ -790,7 +997,7 @@ def run(part):
         fold()
         shutil.rmtree(ROOT)
         return print("fold: all passed")
-    if part == "start":
+    if part in ("start", "clean"):
         # The panes' shells find the stand-in for claude first.
         os.makedirs(f"{ROOT}/zsh")
         with open(f"{ROOT}/zsh/.zshrc", "w") as f:
@@ -815,6 +1022,8 @@ def run(part):
             start_agents()
         elif part == "install":
             install()
+        elif part == "clean":
+            clean_up()
         else:
             tree_map()
         print(f"{part}: all passed")
@@ -831,10 +1040,10 @@ def run(part):
 
 
 if __name__ == "__main__":
-    named = [a for a in sys.argv[1:] if a in ("tree", "map", "move", "start", "install", "fold")]
+    named = [a for a in sys.argv[1:] if a in ("tree", "map", "move", "start", "install", "clean", "fold")]
     if named:
         run(named[0])
     else:
         shutil.rmtree(ROOT)
-        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "move", "start", "install", "fold")]
+        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "move", "start", "install", "clean", "fold")]
         sys.exit(max([p.wait() for p in parts]))
