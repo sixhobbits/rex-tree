@@ -38,6 +38,13 @@ STATE = os.path.join(
     os.environ.get("REX_TREE_STATE_DIR") or os.path.expanduser("~/.local/state/rex-tree"),
     "tree.json",
 )
+CLAUDE = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+# The user's own rules for agents, beside Rex's init.lua. Optional.
+RULES = os.path.join(
+    os.path.dirname(os.environ.get("REX_CONFIG") or "")
+    or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rex"),
+    "rex-tree.md",
+)
 SLOTS = "erdf"
 NOT_A_NODE = 3  # exit status, to tell this apart from a failure
 COLORS = {
@@ -144,7 +151,7 @@ def transcript(block):
         command = record.get("command") or record.get("reported_command") or []
         if "--resume" in command[:-1]:
             session = command[command.index("--resume") + 1]
-            found = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{glob.escape(session)}.jsonl"))
+            found = glob.glob(f"{glob.escape(CLAUDE)}/projects/*/{glob.escape(session)}.jsonl")
             if found:
                 return found[0]
     return None
@@ -160,6 +167,8 @@ def cmd_ls(tree, args):
         state = ", ".join(" ".join(s.values()) for s in i.get("status") or [])
         parts = [i["name"], i.get("title") if i["alive"] else "(no terminal)", i.get("cwd"), state and f"[{state}]"]
         print("  " * depth + i["path"] + "  " + " · ".join(p for p in parts if p))
+    if os.path.isfile(RULES):
+        print(f"\nThe user's own rules for agents in this tree: {RULES}")
 
 
 def cmd_read(tree, args):
@@ -212,7 +221,7 @@ def own_mode():
                        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
     began = time.strftime("%Y-%m-%dT%H:%M:%S", time.strptime(r.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
     mode = None
-    for path in glob.glob(os.path.expanduser(f"~/.claude/projects/*/{glob.escape(session)}.jsonl")):
+    for path in glob.glob(f"{glob.escape(CLAUDE)}/projects/*/{glob.escape(session)}.jsonl"):
         with open(path, errors="replace") as f:
             for line in f:
                 if '"permissionMode"' not in line:
@@ -281,7 +290,7 @@ def cmd_color(tree, args):
 def cmd_slot(args):
     """Fill an empty square of the overview. Run by rex-tree.lua."""
     key = args.slot.upper()
-    print(f"\x1b[?25l\x1b[2J\x1b[H\n  \x1b[2mempty\x1b[0m   \x1b[1m⌥{key}\x1b[0m \x1b[2mcreates a terminal here\x1b[0m", flush=True)
+    print(f"\x1b[?25l\x1b[2J\x1b[H\n  \x1b[2mempty\x1b[0m   \x1b[1m{args.modifier}{key}\x1b[0m \x1b[2mcreates a terminal here\x1b[0m", flush=True)
     signal.pause()
 
 
@@ -412,6 +421,7 @@ def main():
     color.add_argument("color")
     slot = sub.add_parser("slot")
     slot.add_argument("slot", choices=list(SLOTS))
+    slot.add_argument("modifier")
     sub.add_parser("banner")
     args = p.parse_args(sys.argv[1:] or ["ls"])
     if args.cmd == "slot":

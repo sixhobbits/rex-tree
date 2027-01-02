@@ -104,17 +104,17 @@ the nodes below its own.
 ![The rtree command in the Tidewell docs node: listing its children, reading one, and creating another](screenshots/agent.png)
 
 With the skill installed, an agent first decides which pane a new task belongs
-in, and says so. The top pane, one named for an area, or one with several subjects
-below it does only tree jobs, quick answers, briefs and reports. It hands all other
-work down, however small: to a child on the same subject if there is one, or else
-to a new node with a written brief. A pane that
+in, and says so. A pane named for an area, or with several subjects below it,
+keeps quick questions and hands project work down: to a child on the same
+subject if there is one, or else to a new node with a written brief. A pane that
 is already on the subject, or was started with a brief, does the work itself. If
 all four slots are taken, the new node goes below the closest match.
 
 `rtree start r 'invoice export' ~/code/billing 'Read brief.md and do it'` creates
 a node and starts Claude Code there, in the permission mode that the calling
 session is in now. So a child is never stopped by a check that its parent isn't
-under, and never gets more permission than its parent. The mode comes from the
+under, and never gets more permission than its parent. `start` and `transcript`
+only know Claude Code; the other commands work with any agent. The mode comes from the
 caller's transcript. If that can't be read, or the caller isn't a Claude session,
 nothing is started.
 
@@ -123,6 +123,16 @@ paths change: the terminals keep running, with their names and own colours, and
 inherited colours follow the new parent. The screen stays as it is, except that
 a group on screen gains or loses the square. If you are typing in the child that
 leaves, the screen goes with it to its new group.
+
+## Your own settings
+
+Both are optional, and live in Rex's config folder, `~/.config/rex`, not in this
+repo:
+
+- `init.lua`: put `rex_tree = { modifier = "ctrl+alt" }` above the `require` line
+  to use ⌃⌥ in place of ⌥, if you type accents with ⌥ or your shell uses it.
+- `rex-tree.md`: your own rules for agents, in plain words, such as which panes
+  only coordinate. `rtree` points agents to it, and it wins over the skill.
 
 ## How it works
 
@@ -160,28 +170,21 @@ scripting inside an application: Neovim and WezTerm are configured in it too.
 
 ## Memory use
 
-One snapshot of a busy tree in daily use, with Rex 1.0.2 on an M1 Max MacBook Pro
-with 64 GB of memory (2 January 2027): 171 terminals, 84 of them with a coding
-agent. 15 of those were working and the rest waiting, mostly finished.
+Rex and rex-tree take little; the agents take nearly everything. One snapshot of a
+tree with 171 terminals, 84 of them with a coding agent, on Rex 1.0.2 and an Apple
+silicon Mac (January 2027):
 
 | What | Processes | Memory |
 |---|---:|---:|
 | Rex app | 1 | 236 MB |
 | Rex server | 1 | 89 MB |
 | rex-tree (the name above the parent on screen) | 1 | 10 MB |
-| Login and shell processes, for all 171 terminals | 384 | 1.1 GB |
-| Claude Code | 73 | 9.3 GB |
+| Login and shell processes, about 7 MB a terminal | 384 | 1.1 GB |
+| Claude Code, 126 MB each in the middle case | 73 | 9.3 GB |
 | Codex | 18 | 1.4 GB |
-| Antigravity | 2 | 0.3 GB |
 
-So Rex and rex-tree take about 335 MB, a terminal about 7 MB, and the agents
-nearly all the rest. A Claude Code process used 126 MB in the middle case, from
-42 to 207 MB, and keeps its memory while it waits.
-
-The figures are the MEM column of `top`, which includes compressed memory. They
-leave out what the agents had started, such as builds, dev servers and emulators,
-which came to another 10 GB. The Mac was short of memory at the time, with other
-apps and virtual machines open as well.
+An agent keeps its memory while it waits. The figures are the MEM column of `top`,
+which includes compressed memory, without what the agents had started themselves.
 
 ## Files
 

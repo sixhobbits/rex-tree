@@ -16,6 +16,12 @@ local SHELL = TERM .. ".shell"
 local HOME = os.getenv("HOME")
 local STATE_DIR = os.getenv("REX_TREE_STATE_DIR") or (HOME .. "/.local/state/rex-tree")
 local STATE = STATE_DIR .. "/tree.json"
+
+-- Settings come from a global table, set in init.lua before this is required:
+--   rex_tree = { modifier = "ctrl+alt" }
+local MODIFIERS = { alt = "⌥", ["ctrl+alt"] = "⌃⌥" }
+local MOD = (rawget(_G, "rex_tree") or {}).modifier or "alt"
+local KEY = MODIFIERS[MOD] or error('rex_tree.modifier must be "alt" or "ctrl+alt"', 0)
 local SOURCE = debug.getinfo(1, "S").source:gsub("^@", "")
 
 -- Results of calls that must succeed.
@@ -259,17 +265,17 @@ local function relabel(st, live, hint, hint_path)
   end
   local label = crumb
   if st.banner and live[st.banner] then
-    call(st, "set_block_label", { block_id = st.banner, label = "⌥N names this" })
+    call(st, "set_block_label", { block_id = st.banner, label = KEY .. "N names this" })
   end
   if st.staged then
-    label = "⌥S  " .. label
+    label = KEY .. "S  " .. label
   else
     local group = st.group
     local up = path == group and parent(path) or path ~= group and group or nil
-    label = label .. "      ⌥  " .. (up and "S " .. name_of(st, up) .. "   " or "")
+    label = label .. "      " .. KEY .. "  " .. (up and "S " .. name_of(st, up) .. "   " or "")
       .. list_children(st, live, group, path)
     if path ~= group and is_parent(st, live, path) then
-      label = label .. "      ⌥V opens its " .. count_children(st, live, path)
+      label = label .. "      " .. KEY .. "V opens its " .. count_children(st, live, path)
     end
   end
   if hint and hint_path == path then label = hint end
@@ -281,7 +287,7 @@ local function relabel(st, live, hint, hint_path)
       local kids = count_children(st, live, p)
       call(st, "set_block_label", { block_id = st.nodes[p].block,
         label = hint and hint_path == p and hint
-          or "⌥" .. s:upper() .. "  " .. name_of(st, p) .. (kids > 0 and "  (" .. kids .. " inside)" or "") })
+          or KEY .. s:upper() .. "  " .. name_of(st, p) .. (kids > 0 and "  (" .. kids .. " inside)" or "") })
     end
   end
 end
@@ -441,8 +447,8 @@ local function show(st, live, path, view, focus_path, group)
       if exists(st, live, p) then
         pane[s] = ensure(st, live, p)
       else
-        pane[s] = must(call(st, "new_block", { flavor = SHELL, label = "⌥" .. s:upper() .. " creates",
-          options = { shell = "none", command = { program("rtree"), "slot", s } } })).block_id
+        pane[s] = must(call(st, "new_block", { flavor = SHELL, label = KEY .. s:upper() .. " creates",
+          options = { shell = "none", command = { program("rtree"), "slot", s, KEY } } })).block_id
         st.empty[pane[s]] = s
       end
     end
@@ -603,24 +609,24 @@ local function bind(key, move)
 end
 
 for _, s in ipairs(SLOTS) do
-  bind("alt+" .. s, function(st)
+  bind(MOD .. "+" .. s, function(st)
     go(child(st.group, s), nil, st.group)
   end)
 end
 
-bind("alt+s", function(st, _, _, block_id)
+bind(MOD .. "+s", function(st, _, _, block_id)
   local n = st.nodes[st.group]
   local on_parent = n and n.block == block_id
   local group = on_parent and parent(st.group) or st.group
   go(group, nil, group)
 end)
 
-bind("alt+v", function(st, live, at)
+bind(MOD .. "+v", function(st, live, at)
   -- On a child that is a parent, open its group. Otherwise switch the overview.
   if at ~= st.group and is_parent(st, live, at) then return go(at, true, at) end
   go(at, not st.staged, st.group)
 end)
-bind("alt+shift+s", function(_, _, at) promote(at) end)
+bind(MOD .. "+shift+s", function(_, _, at) promote(at) end)
 
 -- These ask a question, which only an action can do. An action can't decline
 -- a key, so outside the tree and on the map they type it into the terminal.
@@ -629,15 +635,20 @@ local function in_tree(ctx, letter)
   local on_map = st and st.map and ctx.block_id == st.map
   if st and ctx.session_id == st.session_id and not on_map then return true end
   if ctx.origin == "key" then
+    -- With ctrl, a terminal gets the letter's control character. The map wants
+    -- the letter itself.
+    if MOD == "ctrl+alt" and not on_map then
+      letter = letter == "/" and "\31" or string.char(letter:byte() % 32)
+    end
     rex.call("block.method", { session_id = ctx.session_id, block_id = ctx.block_id,
       method = "write", args = { data = "\27" .. letter } })
   end
   return false
 end
 
-rex.bind("alt+n", "tree_name")
-rex.bind("alt+g", "tree_map")
-rex.bind("alt+/", "tree_map", { search = true })
+rex.bind(MOD .. "+n", "tree_name")
+rex.bind(MOD .. "+g", "tree_map")
+rex.bind(MOD .. "+/", "tree_map", { search = true })
 
 rex.action{
   name = "tree_promote", title = "Tree: Make This a Parent", args = { path = "string?" },

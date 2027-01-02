@@ -2,8 +2,8 @@
 """End-to-end test of rex-tree against a throwaway Rex server.
 
 Runs its own server, socket and state directory, so the real one is untouched.
-The parts, "tree", "map", "move", "start" and "fold", run at the same time. Name one to
-run only that.
+The parts, "tree", "map", "move", "start", "install" and "fold", run at the same time.
+Name one to run only that.
 """
 import importlib.machinery
 import importlib.util
@@ -51,14 +51,14 @@ def rex(*args, check=True, env=ENV):
     return r.stdout
 
 
-def start():
+def start(own_config=True):
     with open(f"{ROOT}/init.lua", "w") as f:
         f.write('require("rex-tree")\n')
     if not os.path.lexists(f"{ROOT}/rex-tree.lua"):
         os.symlink(f"{HERE}/rex-tree.lua", f"{ROOT}/rex-tree.lua")
     log = open(f"{ROOT}/log", "a")
     p = subprocess.Popen(["rex", "server", "run", "--listen", SOCK, "--state-dir", f"{ROOT}/state",
-                          "--config", f"{ROOT}/init.lua"], env=ENV, stdout=log, stderr=log)
+                          *(["--config", f"{ROOT}/init.lua"] if own_config else [])], env=ENV, stdout=log, stderr=log)
     for _ in range(50):
         if subprocess.run(["rex", "-S", SOCK, "--autostart=false", "ls"], capture_output=True, env=ENV).returncode == 0:
             return p
@@ -744,6 +744,47 @@ def start_agents():
     check("and a folder that doesn't", r.returncode and "no folder" in r.stderr and state()["nodes"] == nodes, r)
 
 
+def install():
+    """The README's own install steps, then the optional settings."""
+    home = ENV["HOME"]
+    with open(f"{HERE}/README.md") as f:
+        steps = re.search(r"## Install.*?```sh\n(.*?)```", f.read(), re.S)[1]
+    steps = re.sub(r"git clone \S+", f"mkdir rex-tree; cp -R '{HERE}'/[!d]* rex-tree", steps)
+    r = subprocess.run(["/bin/sh", "-ec", steps], capture_output=True, text=True, env=ENV, cwd=home)
+    check("the install steps in the README work", r.returncode == 0, r)
+    rex("new", "Other")
+    rex("do", "tree_open", check=False)
+    solo("/", "a clean install opens the tree")
+    press("d")
+    solo("/d", "and its keys work")
+    check("the titles show those keys", "⌥  S Command" in label("/d"), label("/d"))
+
+    def ls():
+        r = subprocess.run([f"{home}/rex-tree/bin/rtree"], capture_output=True, text=True,
+                           env={**ENV, "REX_BLOCK": block("/")})
+        check_quietly("rtree works", r.returncode == 0, r.stderr)
+        return r.stdout
+    check("rtree mentions no rules when there are none", "rules" not in ls(), ls())
+    with open(f"{home}/.config/rex/rex-tree.md", "w") as f:
+        f.write("My rules\n")
+    check("and points to them when there are", f"{home}/.config/rex/rex-tree.md" in ls(), ls())
+    for name in ("rex-tree.md", "init.lua"):
+        r = subprocess.run(["git", "-C", HERE, "check-ignore", "-q", name])
+        check(f"git ignores a {name} in the repo", r.returncode == 0)
+
+    with open(f"{home}/.config/rex/init.lua", "w") as f:
+        f.write('rex_tree = { modifier = "ctrl+alt" }\nrequire("rex-tree")\n')
+    rex("config", "reload")
+    press("s", "ctrl+alt")
+    solo("/", "another modifier can be set")
+    press("v", "ctrl+alt")
+    empty = next(b for b, s in state()["empty"].items() if s == "e")
+    wait_for("the empty square shows the new key", lambda: "⌃⌥E" in rex("capture", "-b", empty))
+    check("and the titles show it", "⌃⌥D" in label("/d"), label("/d"))
+    press("d", handled=False)
+    check("the old keys go to the terminal again", state()["current"] == "/", state())
+
+
 def run(part):
     if part == "fold":
         fold()
@@ -755,7 +796,16 @@ def run(part):
         with open(f"{ROOT}/zsh/.zshrc", "w") as f:
             f.write(f"PATH='{ROOT}/bin':$PATH\n")
         ENV["ZDOTDIR"] = f"{ROOT}/zsh"
-    server = start()
+    if part == "install":
+        # A new user's home folder, with nothing of ours in it.
+        home = f"{ROOT}/home"
+        os.makedirs(f"{home}/.local/state")
+        open(f"{home}/.zshrc", "w").close()
+        for name in ("REX_TREE_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+            ENV.pop(name, None)
+        ENV["HOME"] = home
+        os.symlink(f"{home}/.local/state/rex-tree", f"{ROOT}/tree")
+    server = start(own_config=part != "install")
     try:
         if part == "tree":
             server = restart(server, main())
@@ -763,6 +813,8 @@ def run(part):
             move()
         elif part == "start":
             start_agents()
+        elif part == "install":
+            install()
         else:
             tree_map()
         print(f"{part}: all passed")
@@ -779,10 +831,10 @@ def run(part):
 
 
 if __name__ == "__main__":
-    named = [a for a in sys.argv[1:] if a in ("tree", "map", "move", "start", "fold")]
+    named = [a for a in sys.argv[1:] if a in ("tree", "map", "move", "start", "install", "fold")]
     if named:
         run(named[0])
     else:
         shutil.rmtree(ROOT)
-        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "move", "start", "fold")]
+        parts = [subprocess.Popen([sys.executable, __file__, p, *sys.argv[1:]]) for p in ("tree", "map", "move", "start", "install", "fold")]
         sys.exit(max([p.wait() for p in parts]))

@@ -1,1 +1,4 @@
 __pycache__/
+# A user's own settings and rules, which belong in the Rex config folder
+/rex-tree.md
+/init.lua

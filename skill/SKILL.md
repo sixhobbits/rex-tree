@@ -25,6 +25,9 @@ rtree color e r/d blue    # color those nodes and everything below them
 rtree color e off         # back to the color inherited from above
 ```
 
+If `rtree` names a file with the user's own rules, read it before you go on.
+Where it differs from this skill, it wins.
+
 ## Which pane does the work
 
 Decide this for each new task, before working on it. Run `rtree`, then say in
@@ -33,16 +36,12 @@ stays where that work is.
 
 1. If you were started with a brief for this task, do it here. Never pass the
    whole task down again.
-2. A high-level pane (the top one, one named for an area, or one with several
-   subjects below it) doesn't do the work itself. It does only these:
-   - tree jobs: list, read, name, color, move and message panes
-   - quick answers, from what you know or what the panes below already report
-   - briefs, and reporting back to the user
-
-   Hand down everything else, however small, and also when it is about rex-tree
-   itself: anything that edits files, commits, deploys, needs a script or needs
-   investigating. Read only enough to choose the pane and write the brief. The
-   child does the investigating.
+2. A coordinating pane (one named for an area, or with several subjects below it)
+   hands project work down, so that it stays free for the user. That is work that
+   changes a project's files or needs investigating. Keep what is quick: answers,
+   tree jobs (list, read, name, color, move and message panes), briefs, and
+   reports on the panes below. Read only enough to choose the pane and write the
+   brief. The child does the investigating.
    - If a pane below is on the same subject, use it. Read its screen first. If
      it is busy, or asking the user something, use a free slot below it.
    - If none is, create one in a free slot of yours.
@@ -64,8 +63,9 @@ Always use `start` for this, never `new` and then `send 'cd … && claude …'`:
 loses your permission mode, and the child gets stopped by checks you aren't
 under. `start` gives it your own mode, and never more. Add `--model MODEL` or
 `--fork SESSION` if you need them. If it refuses, tell the user; don't start
-Claude another way. If you are Codex, `start` doesn't work: use `new`, then
-`send` a `codex` command with the same sandbox and approval options as yours.
+Claude another way. `start` only knows Claude Code. If you are another agent, such
+as Codex, use `new`, then `send` the command that starts your own kind, with the
+same sandbox and approval options as yours.
 
 Read its screen to see that it started, and tell the user where the work went.
 
