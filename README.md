@@ -152,13 +152,13 @@ agent. 15 of those were working and the rest waiting, mostly finished.
 |---|---:|---:|
 | Rex app | 1 | 236 MB |
 | Rex server | 1 | 89 MB |
-| rex-tree (the name above the parent on screen) | 1 | under 10 MB |
+| rex-tree (the name above the parent on screen) | 1 | 10 MB |
 | Login and shell processes, for all 171 terminals | 384 | 1.1 GB |
 | Claude Code | 73 | 9.3 GB |
 | Codex | 18 | 1.4 GB |
 | Antigravity | 2 | 0.3 GB |
 
-So Rex and rex-tree take about 330 MB, a terminal about 7 MB, and the agents
+So Rex and rex-tree take about 335 MB, a terminal about 7 MB, and the agents
 nearly all the rest. A Claude Code process used 126 MB in the middle case, from
 42 to 207 MB, and keeps its memory while it waits.
 
